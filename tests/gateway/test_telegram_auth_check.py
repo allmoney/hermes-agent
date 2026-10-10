@@ -167,7 +167,7 @@ def test_allowlist_dm_with_explicit_pair_behavior_reaches_gateway(monkeypatch):
     runner = Runner()
     adapter = _make_adapter()
     adapter._message_handler = runner.handle
-    msg = _make_message(from_user_id=999, chat_id=999, chat_type="private")
+    msg = _make_message(from_user_id=111, chat_id=999, chat_type="private")
 
     assert adapter._is_user_authorized_from_message(msg) is True
 
@@ -189,7 +189,7 @@ def test_allowlist_dm_without_pair_behavior_still_early_rejects(monkeypatch):
     runner = Runner()
     adapter = _make_adapter()
     adapter._message_handler = runner.handle
-    msg = _make_message(from_user_id=999, chat_id=999, chat_type="private")
+    msg = _make_message(from_user_id=111, chat_id=999, chat_type="private")
 
     assert adapter._is_user_authorized_from_message(msg) is False
 
@@ -200,7 +200,7 @@ def test_allow_from_dm_with_pair_override_reaches_gateway():
         allow_from=["111"],
         unauthorized_dm_behavior="pair",
     )
-    msg = _make_message(from_user_id=999, chat_id=999, chat_type="dm")
+    msg = _make_message(from_user_id=111, chat_id=999, chat_type="dm")
     assert adapter._is_user_authorized_from_message(msg) is True
 
 
@@ -221,7 +221,7 @@ def test_allowlist_group_with_pair_behavior_still_early_rejects(monkeypatch):
     runner = Runner()
     adapter = _make_adapter(group_allow_from=["111"])
     adapter._message_handler = runner.handle
-    msg = _make_message(from_user_id=999, chat_id=-100, chat_type="group")
+    msg = _make_message(from_user_id=111, chat_id=-100, chat_type="group")
 
     assert adapter._is_user_authorized_from_message(msg) is False
 
@@ -262,7 +262,7 @@ async def test_unauthorized_dm_with_pair_behavior_builds_event(monkeypatch):
 
     update = SimpleNamespace(
         update_id=1,
-        message=_make_message(from_user_id=999, chat_id=999, chat_type="private"),
+        message=_make_message(from_user_id=111, chat_id=999, chat_type="private"),
         effective_message=None,
     )
     await adapter._handle_text_message(update, SimpleNamespace())
