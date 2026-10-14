@@ -16,7 +16,7 @@ class _Runner:
         return self.adapter if source.platform == Platform.TELEGRAM else None
 
     def _enqueue_fifo(self, session_key, event, adapter):
-        self.restored.append((session_key, event.text, event.metadata["queue_id"]))
+        self.restored.append((session_key, event.text, event.metadata["queue_id"], event))
 
 
 def test_queue_ledger_restores_fifo_and_acks(tmp_path, monkeypatch):
@@ -29,7 +29,7 @@ def test_queue_ledger_restores_fifo_and_acks(tmp_path, monkeypatch):
 
     runner = _Runner()
     assert spool.restore_into_runner(runner) == 2
-    assert runner.restored == [
+    assert [(x[0], x[1], x[2]) for x in runner.restored] == [
         ("agent:main:telegram:dm:210540672", "one", q1),
         ("agent:main:telegram:dm:210540672", "two", q2),
     ]
@@ -64,6 +64,23 @@ def test_each_telegram_item_persists_its_own_reply_anchor(tmp_path, monkeypatch)
     assert spool.backfill_reply_anchors() == 1
     by_id = {item["id"]: item for item in spool.pending()}
     assert by_id[second]["metadata"]["queue_reply_anchor"] == "222"
+
+
+def test_restore_rehydrates_quoted_context_and_keeps_task_anchor(tmp_path, monkeypatch):
+    monkeypatch.setattr(spool, "_path", lambda: tmp_path / "queued_prompts.json")
+    source = {"platform": "telegram", "chat_id": "210540672", "message_id": "task-2"}
+    spool.enqueue(session_key="agent:main:telegram:dm:210540672", text="do it",
+                  source=source, metadata={"quoted_message_id": "quoted-1",
+                                             "quoted_message_text": "prior context",
+                                             "quoted_author_name": "Alice"})
+    runner = _Runner()
+    assert spool.restore_into_runner(runner) == 1
+    # The test runner records only the restored text/id; inspect the event via
+    # a small capture to ensure both independent concepts survive restore.
+    assert runner.restored[0][3].message_id == "task-2"
+    assert runner.restored[0][3].reply_to_message_id == "quoted-1"
+    assert runner.restored[0][3].reply_to_text == "prior context"
+    assert runner.restored[0][3].reply_to_author_name == "Alice"
 
 
 def test_queue_ack_requires_real_turn_completion():

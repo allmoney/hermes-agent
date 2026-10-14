@@ -8914,6 +8914,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 text=getattr(queued_event, "text", "") or "",
                 source=queued_event.source.to_dict(),
                 metadata=_meta,
+                # OCT14_PMID_DEDUP: persist the platform (Telegram) message id
+                # as its own durable field, outside SessionSource / metadata so
+                # SessionSource.from_dict is untouched. Restore re-attaches it
+                # to the live event so the transcript row gets a
+                # platform_message_id and has_platform_message_id() dedupes by
+                # id instead of by text.
+                platform_message_id=(
+                    str(getattr(queued_event, "message_id", "") or "")
+                    or (str(_reply_anchor) if _reply_anchor is not None else None)
+                ),
             )
             queued_event.metadata["queue_id"] = _qid
             if _reply_anchor is not None:
@@ -20415,7 +20425,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 session_id=_run_start_session_id,
                 session_key=session_key,
                 run_generation=run_generation,
-                event_message_id=self._reply_anchor_for_event(event),
+                event_message_id=(
+                    # OCT14_PMID_DEDUP: a restored durable /q item carries its
+                    # own platform message id; prefer it over the session-level
+                    # anchor so the persisted user row is keyed by the real
+                    # inbound message and the retry guard can match it.
+                    (getattr(event, "metadata", None) or {}).get("queue_platform_message_id")
+                    or self._reply_anchor_for_event(event)
+                ),
                 channel_prompt=event.channel_prompt,
                 moa_config=getattr(event, "_moa_config", None),
                 persist_user_message=persist_user_message,
@@ -20472,9 +20489,34 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if _is_gateway_hidden_reasoning_incomplete_turn(agent_result):
                 response = ""
             try:
-                from gateway.response_filters import is_intentional_silence_agent_result
+                # HANDOFF_PATCH_OCT06_REPLAY_LANE_SILENCE_GUARD: replayed
+                # startup-restore / queued-retry events re-enter through this
+                # main path (not the SEP28 queued branch), and their cron
+                # payloads keep autonomous shapes the strict predicate misses.
+                # Union the autonomous matcher in, gated on the replay flags so
+                # interactive prose stays loud; never silence a failed turn.
+                from gateway.response_filters import (
+                    is_autonomous_silence_response,
+                    is_intentional_silence_agent_result,
+                )
+                _replay_lane = bool(
+                    getattr(event, "_hermes_startup_restore_replay", False)
+                    or getattr(event, "_hermes_queued_retry_replay", False)
+                )
+                if _replay_lane:
+                    # Propagate the lane onto the source so the stream
+                    # consumer (built later from ctx.source) applies the
+                    # same union on its streaming seam.
+                    try:
+                        source.autonomous_replay_lane = True
+                    except Exception:
+                        pass
                 _intentional_silence = is_intentional_silence_agent_result(
                     agent_result, response,
+                ) or (
+                    _replay_lane
+                    and not agent_result.get("failed")
+                    and is_autonomous_silence_response(response)
                 )
             except Exception:
                 _intentional_silence = False
@@ -20910,8 +20952,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 }
                 if persist_user_display_kind:
                     _user_entry["display_kind"] = persist_user_display_kind
-                if event.message_id:
-                    _user_entry["message_id"] = str(event.message_id)
+                # OCT14_PMID_DEDUP: stamp the inbound platform message id onto
+                # the persisted user row. Without it the row's
+                # platform_message_id stays NULL, has_platform_message_id()
+                # never matches, and a re-injected/retried turn is persisted
+                # again as a brand-new task (the "#third lap" loop).
+                _evt_mid = event.message_id or (
+                    (getattr(event, "metadata", None) or {}).get("queue_platform_message_id")
+                )
+                if _evt_mid:
+                    _user_entry["message_id"] = str(_evt_mid)
                 # Dedupe: skip if this platform message_id is already in the
                 # transcript (prevents duplicate user turns on Telegram retries
                 # after transient failures). #47237
@@ -22627,7 +22677,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         )
         metadata.update(item_metadata)
         if anchor is not None:
-            if metadata.get("thread_id") is not None:
+            # BUNDLED_PATCH_OCT08_REPLY_ANCHOR_PLATFORM_GUARD: the Telegram
+            # reply key must never leak into non-Telegram deliveries (Discord
+            # threads carry thread_id too, and its adapter would receive a
+            # meaningless telegram_* field). Only Telegram consumes it.
+            if (
+                metadata.get("thread_id") is not None
+                and getattr(queued_source, "platform", None) == Platform.TELEGRAM
+            ):
                 metadata["telegram_reply_to_message_id"] = str(anchor)
             metadata["queue_reply_anchor"] = str(anchor)
         return queued_source, metadata, anchor
@@ -28076,6 +28133,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             fresh_final_after_seconds=_fresh_final_secs,
             transport=scfg.transport or "edit",
             chat_type=getattr(source, "chat_type", "") or "",
+            # HANDOFF_PATCH_OCT06_REPLAY_LANE_SILENCE_GUARD: replayed
+            # autonomous turns (startup-restore / queued-retry) stream too;
+            # the consumer needs the lane flag to apply the autonomous
+            # silence matcher on its streaming seam.
+            autonomous_lane=bool(getattr(source, "autonomous_replay_lane", False)),
         )
         return _consumer_cfg, _pause_typing_before_finalize
 
@@ -31350,8 +31412,11 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         _shutdown_gateway_health_export(runner)
         return False
     # Adapters are connected at this point, so durable Telegram /queue items
-    # can be reconstructed into the normal FIFO drain path.
-    runner._restore_durable_queued_events()
+    # can be reconstructed into the normal FIFO drain path. Keep alternate
+    # runner implementations (including startup test doubles) compatible.
+    restore_durable_queue = getattr(runner, "_restore_durable_queued_events", None)
+    if callable(restore_durable_queue):
+        restore_durable_queue()
     # Recover any pending messages flushed during a previous shutdown (#72680).
     try:
         from gateway.shutdown_flush import recover_pending_to_db

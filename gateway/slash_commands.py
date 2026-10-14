@@ -206,7 +206,14 @@ class GatewaySlashCommandsMixin:
         # state (model/reasoning overrides, one-turn restores, model notes,
         # last-resolved cache, /queue overflow) + security state in one
         # funnel call. See _CONVERSATION_SCOPED_STATE in gateway/run.py.
-        self._clear_conversation_scope(session_key, reason="session_reset")
+        # HANDOFF_PATCH_SEP14_QUEUE_CARRYOVER: /new continues the SAME chat, so
+        # durable /queue work is taken out of the ledger here (archived first)
+        # and re-attached to the fresh session below instead of being deleted.
+        # The previous behaviour silently destroyed every unacked task the
+        # moment the user typed /new (2026-09-14 incident: 6 items lost).
+        _carried_queue = self._clear_conversation_scope(
+            session_key, reason="session_reset", carry_over=True
+        ) or []
 
         # The old conversation's in-flight async delegations end WITH it
         # (#55578): after the reset rotates the session id, their completions
@@ -348,9 +355,47 @@ class GatewaySlashCommandsMixin:
         except Exception:
             _tip_line = ""
 
+        # HANDOFF_PATCH_SEP14_QUEUE_CARRYOVER: re-attach the carried items to
+        # the FRESH session (the chat-scoped session_key is unchanged; only the
+        # session id rotated) and tell the user instead of losing the queue.
+        _carry_note = ""
+        if _carried_queue:
+            # sep17: must go through the runner instance — a bare name is a
+            # NameError (the helper is a method on the gateway runner, defined in
+            # gateway/run.py), which aborted this handler mid-flight and left
+            # the carried items archived instead of re-attached (30 items lost
+            # on 2026-09-17 11:42). The two sibling call sites in run.py already
+            # use the bound form; this one did not.
+            self._reattach_carried_over_queue_items(_carried_queue, reason="new_command")
+            # HANDOFF_PATCH_OCT14_QUEUE_BANNER_COUNT: take_session() returns the
+            # whole ledger slice for the chat — served entries are settled
+            # evidence that carry_over_requeue already skips for live
+            # injection, but this banner counted and listed them as "queued
+            # task(s) that will still be run". Count/snippets must use unserved
+            # items only, or the user sees already-answered tasks advertised
+            # as pending re-runs (2026-10-14: banner said 19, only 11 live).
+            _carry_live = [
+                _it
+                for _it in _carried_queue
+                if isinstance(_it, dict) and not _it.get("served_at")
+            ]
+            if _carry_live:
+                try:
+                    _carry_note = t(
+                        "gateway.reset.queue_carried", count=len(_carry_live)
+                    )
+                except Exception:
+                    _carry_note = ""
+                for _carried_item in _carry_live[:5]:
+                    _snippet = " ".join(str(_carried_item.get("text") or "").split())[:60]
+                    if _snippet:
+                        _carry_note += f"\n  • {_snippet}"
+                if len(_carry_live) > 5:
+                    _carry_note += f"\n  • … +{len(_carry_live) - 5}"
+
         if session_info:
-            return EphemeralReply(f"{header}\n\n{session_info}{_tip_line}")
-        return EphemeralReply(f"{header}{_tip_line}")
+            return EphemeralReply(f"{header}\n\n{session_info}{_tip_line}{_carry_note}")
+        return EphemeralReply(f"{header}{_tip_line}{_carry_note}")
 
     async def _handle_profile_command(self, event: MessageEvent) -> str:
         """Handle /profile — show the profile serving this source and its home.
