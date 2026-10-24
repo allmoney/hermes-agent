@@ -7,9 +7,12 @@ blocks completion, and never upgrades targeted checks into "repo green".
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import shlex
 import sqlite3
+import stat
 import tempfile
 import threading
 from contextlib import contextmanager
@@ -27,7 +30,7 @@ _MAX_EVIDENCE_AGE_DAYS = 30
 _MAX_EVENTS_PER_SESSION_ROOT = 100
 _MAX_TOTAL_UNREFERENCED_EVENTS = 10_000
 _AD_HOC_SCRIPT_NAME_PREFIXES = ("hermes-verify-", "hermes-ad-hoc-")
-_VERIFY_SCHEMA_VERSION = 1
+_VERIFY_SCHEMA_VERSION = 2  # HANDOFF_PATCH_SEP20_VERIFICATION_VERSIONS
 
 
 @dataclass(frozen=True)
@@ -141,6 +144,11 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    # Additive migration: old evidence has no file-version binding and must
+    # be rechecked before it can suppress the completion guard.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(verification_state)")}
+    if "verified_paths_json" not in columns:
+        conn.execute("ALTER TABLE verification_state ADD COLUMN verified_paths_json TEXT")
     conn.execute(
         """
         CREATE INDEX IF NOT EXISTS idx_verification_events_session_root
@@ -228,7 +236,10 @@ def _split_shell_segments(command: str, *, posix: bool = True) -> list[_ShellSeg
 
 
 def _exit_status_is_attributable(
-    segments: list[_ShellSegment], match_index: int, exit_code: int
+    segments: list[_ShellSegment],
+    match_index: int,
+    exit_code: int,
+    output_proves_status: bool = False,
 ) -> bool:
     """Whether the shell's status proves the matched segment's own status."""
     if not segments or not 0 <= match_index < len(segments):
@@ -245,8 +256,15 @@ def _exit_status_is_attributable(
 
     sequence = segments[sequence_start:]
     operators = [segment.following_operator for segment in sequence[:-1]]
-    if any(operator in {"|", "|&", "||"} for operator in operators):
-        return False
+    if any(operator in {"||", "|"} for operator in operators):
+        # MODEB_PIPE_TAIL_EVIDENCE_OCT24: a pipeline's exit status belongs to
+        # its LAST command, so `pytest | tail` alone proves nothing about the
+        # test. But the CALLER may pass a stronger, independent proof — the
+        # parsed output — via ``output_proves_status``. Keep the operator gate
+        # strict and let that proof override it, so `pytest -q | tail -2` whose
+        # tail reads "1233 passed" still records evidence while `... | tail`
+        # of a failing run cannot.
+        return bool(output_proves_status)
     if len(sequence) == 1:
         return True
     return int(exit_code) == 0 and all(operator == "&&" for operator in operators)
@@ -311,24 +329,58 @@ def _equivalent_needles(needle: list[str]) -> list[list[str]]:
     return candidates
 
 
+def _output_proves_pass(output: str) -> bool:
+    """Whether a test runner's own summary line proves the run passed.
+
+    oct24: the only proof a pipeline otherwise destroys. ``pytest -q | tail``
+    loses the test's exit status (the shell reports tail's), but the runner
+    still prints its verdict. Accept the unambiguous summary forms only —
+    an explicit failure/error count of 0, or "N passed" with no failure token
+    anywhere in the captured text.
+    """
+    text = (output or "").strip()
+    if not text:
+        return False
+    last = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not last:
+        return False
+    tail_text = "\n".join(last[-3:]).lower()
+    if re.search(r"\b\d+\s+(failed|error|errors)\b", tail_text):
+        return False
+    if "passed" not in tail_text:
+        return False
+    return bool(re.search(r"\b\d+\s+passed\b", tail_text))
+
+
 def _find_canonical_match(
     command: str,
     canonical_commands: list[str],
     exit_code: int,
+    output: str = "",
 ) -> Optional[tuple[str, list[str]]]:
     """Return ``(canonical, trailing_args)`` for the first detected command."""
 
     segments = _split_shell_segments(command)
+    proves = _output_proves_pass(output) if int(exit_code) == 0 else False
     for canonical in canonical_commands:
         needle = _canonical_tokens(canonical)
         if not needle:
             continue
         for index, segment in enumerate(segments):
             candidate_tokens = _strip_command_prefix(segment.tokens)
+            # The executable may be selected by an absolute/venv path. Only
+            # normalize the known Python/pytest executable, never arbitrary
+            # tokens (which would turn `echo pytest` into evidence).
+            if needle == ["pytest"] and candidate_tokens:
+                executable = Path(candidate_tokens[0]).name
+                if re.fullmatch(r"python(?:3(?:\.\d+)?)?", executable):
+                    candidate_tokens = ["python", *candidate_tokens[1:]]
+                elif executable == "pytest":
+                    candidate_tokens = ["pytest", *candidate_tokens[1:]]
             for candidate in _equivalent_needles(needle):
                 if (
                     candidate_tokens[:len(candidate)] == candidate
-                    and _exit_status_is_attributable(segments, index, exit_code)
+                    and _exit_status_is_attributable(segments, index, exit_code, proves)
                 ):
                     return canonical, candidate_tokens[len(candidate):]
     return None
@@ -535,7 +587,7 @@ def classify_verification_command(
         return None
 
     verify_commands = list(facts.get("verifyCommands") or [])
-    match = _find_canonical_match(command, verify_commands, int(exit_code))
+    match = _find_canonical_match(command, verify_commands, int(exit_code), output)
     is_ad_hoc = False
     if match is None and not verify_commands:
         ad_hoc_args = _find_ad_hoc_match(command, facts.get("root"), int(exit_code))
@@ -568,18 +620,95 @@ def record_terminal_result(
     exit_code: int,
     output: str = "",
 ) -> Optional[dict[str, Any]]:
-    """Record a foreground terminal result when it is verification evidence."""
+    """Record a foreground terminal result when it is verification evidence.
 
-    evidence = classify_verification_command(
-        command,
-        cwd=cwd,
-        session_id=session_id,
-        exit_code=exit_code,
-        output=output,
-    )
-    if evidence is None:
-        return None
-    return _insert_evidence(evidence)
+    oct23: evidence must be anchored to the *workspaces that own the changed
+    paths*, not to the session's last ``cd``. The old single-cwd classify keyed
+    off ``command_cwd`` (the recorded session cwd, i.e. the most recent ``cd``),
+    so a pytest run in ``/root/.hermes/scripts`` — whose last ``cd`` happened
+    to land in ``/root/family-budget-bot`` — was classified under the *other*
+    root's ``verifyCommands`` and the ``scripts/`` row stayed
+    ``unverified``/``stale`` no matter how often the correct command was
+    re-run ("the 124-passed global pytest"). We now classify the command
+    against every known project root, prefer the cwd-derived root when it
+    matches, and record the evidence under each matching root so the
+    verify-on-stop guard finds it regardless of which workspace's changed
+    paths it is auditing.
+    """
+    roots = _candidate_evidence_roots(command, cwd)
+    recorded: Optional[dict[str, Any]] = None
+    for root in roots:
+        evidence = classify_verification_command(
+            command,
+            cwd=root,
+            session_id=session_id,
+            exit_code=exit_code,
+            output=output,
+        )
+        if evidence is None:
+            continue
+        rec = _insert_evidence(evidence)
+        if rec is not None and recorded is None:
+            recorded = rec
+    return recorded
+
+
+def _candidate_evidence_roots(command: str, cwd: str | Path | None) -> list[str]:
+    """Return the project roots against which *command* should be classified.
+
+    The cwd-derived root comes first (it wins the match when it is a valid
+    verify workspace); any other known project root whose manifest or a test
+    file makes it a verification workspace is appended as a fallback. The cwd
+    root is de-duplicated so we never classify the same root twice.
+    """
+    from pathlib import Path as _P
+    from agent.coding_context import project_facts_for, _resolve_cwd, _git_root, _marker_root
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(root: str | Path | None) -> None:
+        if not root:
+            return
+        try:
+            resolved = str(_P(str(root)).resolve())
+        except Exception:
+            return
+        if resolved not in seen:
+            seen.add(resolved)
+            ordered.append(resolved)
+
+    # 1) cwd-derived root (primary): the workspace the command is actually in.
+    _add(cwd)
+
+    # 2) fallback: every root the command *mentions* (paths in it) that is a
+    #    project root. This is what lets a pytest run whose session cwd points
+    #    elsewhere still anchor evidence to the workspace named in the command.
+    for token in re.split(r"\s+", command or ""):
+        if "/" not in token:
+            continue
+        candidate = _P(token).expanduser()
+        if not candidate.exists():
+            continue
+        try:
+            resolved = candidate.resolve()
+        except Exception:
+            continue
+        _add(resolved)
+
+    # 3) fallback: the cwd's git root and its parent roots (covers a
+    #    subdirectory-of-workspace command).
+    if cwd:
+        try:
+            _add(_git_root(_resolve_cwd(cwd)))
+            _add(_marker_root(_resolve_cwd(cwd)))
+            parent = _P(str(cwd)).resolve().parent
+            _add(_git_root(parent))
+            _add(_marker_root(parent))
+        except Exception:
+            pass
+
+    return ordered
 
 
 def record_verify_run(
@@ -627,11 +756,47 @@ def record_verify_run(
     return _insert_evidence(evidence)
 
 
+def _path_version(raw: str) -> str | None:
+    """Content and permission binding; unreadable/non-files fail closed."""
+    try:
+        path = Path(raw)
+        before = path.stat()
+        if not stat.S_ISREG(before.st_mode) or before.st_size > 16 * 1024 * 1024:
+            return None
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        after = path.stat()
+        if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+        ):
+            return None
+        return f"{after.st_mode}:{digest}"
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return None
+
+
 def _insert_evidence(evidence: VerificationEvidence) -> dict[str, Any]:
     """Insert a classified evidence row and repoint the workspace state."""
     created_at = _utc_now()
     with _DB_LOCK:
         with _transaction() as conn:
+            previous = conn.execute(
+                "SELECT changed_paths_json, verified_paths_json FROM verification_state "
+                "WHERE session_id = ? AND root = ?",
+                (evidence.session_id, evidence.root),
+            ).fetchone()
+            paths = set()
+            if previous is not None:
+                paths.update(json.loads(previous["changed_paths_json"] or "[]"))
+                paths.update(json.loads(previous["verified_paths_json"] or "{}"))
+            versions = {}
+            for raw in paths:
+                path = Path(raw).expanduser()
+                if not path.is_absolute():
+                    path = Path(evidence.root) / path
+                versions[str(path)] = _path_version(str(path))
             cur = conn.execute(
                 """
                 INSERT INTO verification_events(
@@ -659,14 +824,16 @@ def _insert_evidence(evidence: VerificationEvidence) -> dict[str, Any]:
             conn.execute(
                 """
                 INSERT INTO verification_state(
-                    session_id, root, last_event_id, last_edit_at, changed_paths_json
-                ) VALUES (?, ?, ?, NULL, '[]')
+                    session_id, root, last_event_id, last_edit_at, changed_paths_json,
+                    verified_paths_json
+                ) VALUES (?, ?, ?, NULL, '[]', ?)
                 ON CONFLICT(session_id, root) DO UPDATE SET
                     last_event_id = excluded.last_event_id,
                     last_edit_at = NULL,
-                    changed_paths_json = '[]'
+                    changed_paths_json = '[]',
+                    verified_paths_json = excluded.verified_paths_json
                 """,
-                (evidence.session_id, evidence.root, event_id),
+                (evidence.session_id, evidence.root, event_id, json.dumps(versions, sort_keys=True)),
             )
             _prune_old_events(conn, session_id=evidence.session_id, root=evidence.root)
             conn.commit()
@@ -750,7 +917,7 @@ def verification_status(
         with _transaction() as conn:
             state = conn.execute(
                 """
-                SELECT last_event_id, last_edit_at, changed_paths_json
+                SELECT last_event_id, last_edit_at, changed_paths_json, verified_paths_json
                 FROM verification_state
                 WHERE session_id = ? AND root = ?
                 """,
@@ -791,6 +958,16 @@ def verification_status(
         status = "stale"
     else:
         status = evidence["status"]
+    if status == "passed":
+        try:
+            versions = json.loads(state["verified_paths_json"] or "null")
+            if not isinstance(versions, dict) or any(
+                not isinstance(version, str) or _path_version(path) != version
+                for path, version in versions.items()
+            ):
+                status = "stale"
+        except (TypeError, ValueError, OSError):
+            status = "stale"
     return {
         "status": status,
         "evidence": evidence,
