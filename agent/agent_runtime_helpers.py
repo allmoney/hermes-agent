@@ -1101,11 +1101,10 @@ def recover_with_credential_pool(
         # Runtime credentials can be resolved by a separate pool instance,
         # leaving this recovery pool without ``current_id``. Match the key
         # that actually failed instead of quarantining a different account.
-        next_entry = pool.mark_exhausted_and_rotate(
-            status_code=rotate_status,
-            error_context=error_context,
-            api_key_hint=_api_key_hint,
-        )
+        # BUNDLED_PATCH_POOL_FAILURE_REASON (restored Oct10): route through
+        # _rotate_failed_credential so failure_reason/credential_id survive —
+        # the v0.20.4 merge inlined these calls and dropped the kwargs.
+        next_entry = _rotate_failed_credential(rotate_status)
         if next_entry is not None:
             _ra().logger.info(
                 "Credential %s (billing) — rotated to pool entry %s",
@@ -1138,11 +1137,7 @@ def recover_with_credential_pool(
                 current_last_status,
             )
             rotate_status = status_code if status_code is not None else 429
-            next_entry = pool.mark_exhausted_and_rotate(
-                status_code=rotate_status,
-                error_context=error_context,
-                api_key_hint=_api_key_hint,
-            )
+            next_entry = _rotate_failed_credential(rotate_status)
             if next_entry is not None:
                 _ra().logger.info(
                     "Credential %s (rate limit, pre-exhausted) — rotated to pool entry %s",
@@ -1166,11 +1161,7 @@ def recover_with_credential_pool(
         if not has_retried_429 and not usage_limit_reached:
             return False, True
         rotate_status = status_code if status_code is not None else 429
-        next_entry = pool.mark_exhausted_and_rotate(
-            status_code=rotate_status,
-            error_context=error_context,
-            api_key_hint=_api_key_hint,
-        )
+        next_entry = _rotate_failed_credential(rotate_status)
         if next_entry is not None:
             _ra().logger.info(
                 "Credential %s (rate limit) — rotated to pool entry %s",
@@ -1274,11 +1265,7 @@ def recover_with_credential_pool(
         # Refresh failed — rotate to next credential instead of giving up.
         # The failed entry is already marked exhausted by the refresh attempt.
         rotate_status = status_code if status_code is not None else 401
-        next_entry = pool.mark_exhausted_and_rotate(
-            status_code=rotate_status,
-            error_context=error_context,
-            api_key_hint=_api_key_hint,
-        )
+        next_entry = _rotate_failed_credential(rotate_status)
         if next_entry is not None:
             _ra().logger.info(
                 "Credential %s (auth refresh failed) — rotated to pool entry %s",
@@ -1756,6 +1743,7 @@ def restore_primary_runtime(agent) -> bool:
         # ── Reset fallback chain for the new turn ──
         agent._fallback_activated = False
         agent._fallback_index = 0
+        agent._rate_limit_backoff_count = 0  # reset exponential backoff counter (BUNDLED_PATCH_BACKOFF_ESCALATION)
 
         # Reset the stale-call circuit breaker (#58962): the streak measured
         # the FALLBACK provider we're leaving; the restored primary deserves
@@ -3814,6 +3802,14 @@ def looks_like_codex_intermediate_ack(
     if len(assistant_text) > (4000 if unfinished_report else 1200):
         return False
 
+    # HANDOFF_PATCH_SEP21_ACK_NEGATION: narrow, user-approved negation only.
+    # Mask local negated obligation cues, not handoff clauses or obligations
+    # elsewhere in a reply. Independent affirmative actions must stay visible.
+    assistant_text = re.sub(
+        r"\bне\s+(?:нужно|надо|осталось|остались|оста[её]тся)\b",
+        "", assistant_text,
+    )
+
     # MODEB_RU_INTENT_ACK_JUL21: EN + RU future-ack / action verbs so
     # Telegram RU prose ("Пишу…", "Сейчас сделаю…") is intercepted when
     # intent_ack_continuation is on for non-codex api_modes.
@@ -3821,10 +3817,16 @@ def looks_like_codex_intermediate_ack(
         re.search(
             (
                 r"\b(i['’]ll|i will|let me|i can do that|i can help with that)\b"
-                r"|\b(сейчас|сразу|уже|дальше)\b"
+                # HANDOFF_PATCH_SEP20_COMPLETION_ACK: past-tense summaries are final.
+                # "уже" means "already", not future intent. Pairing it
+                # with a past-tense report's "проверка" caused completed
+                # delegation summaries to spuriously demand more tools.
+                # "Уже проверяю" is still caught by the verb below.
+                # Temporal adverbs alone also occur in past-tense reports;
+                # actual first-person action verbs below still trigger.
                 r"|(?:^|[\s.,;:!?«\"'(—–-])"
                 r"(пишу|создаю|делаю|проверю|гляну|посмотрю|соберу|допишу|запущу|"
-                r"исправлю|обновлю|сохраню|добавлю|настрою|продолжу|остается|осталось|остались|нужно|надо|"
+                r"исправлю|обновлю|сохраню|добавлю|настрою|продолжу|оста[её]тся|осталось|остались|нужно|надо|"
                 # MODEB_RU_PROGRESSIVE_ACK_JUL22:
                 # MODEB_RU_TESTIR_ACK_JUL24: mid-task "Тестирую…" / "Проверяю…" stop-without-tools
                 # (kwork chat session: msg 457840 finish_reason=stop, no tool_calls). Telegram models can announce
@@ -3836,6 +3838,18 @@ def looks_like_codex_intermediate_ack(
                 # index.html/app.js», which previously ended a Telegram turn
                 # after discovery without taking the promised next tool action.
                 r"работаю|фиксирую|"
+                # MODEB_RU_NARRATION_OCT24: first-person present narration of an
+                # in-flight action ("Смотрю раздел…", "Ищу определение…").
+                # Three prior gaps were each fixed by appending a single literal
+                # (JUL22 «обновляю», AUG01 «работаю»); a word list always lags.
+                # Stem match covers every inflection instead: смотр/гляд/ищу/
+                # чита/открыва/беру/хожу/захожу/сверя/слуша/кур/прав.
+                # Past-tense forms (смотрел, искал, читал) are completed reports
+                # and must stay final — so the stem is paired with an
+                # "not-followed-by-past-suffix" guard.
+                r"(?:смотр|гляж|гляд|ищ|чита|открыва|беру|берём|хожу|захожу|"
+                r"сверя|слуша|куриру|правлю|переписыва|выясня|уточня)"
+                r"(?!\w*(?:л|ла|ли|лся|лась|лись)\b)|"
                 r"сейчас\s+сделаю|сразу\s+(?:пишу|создаю|сделаю)|"
                 r"через\s+execute_code|через\s+write_file)"
             ),
@@ -3895,6 +3909,21 @@ def looks_like_codex_intermediate_ack(
         "остались",
         "выполн",
         "довести",
+        # MODEB_RU_NARRATION_OCT24: stem forms for present narration.
+        # Must mirror has_future_ack above, or the detector exits at the
+        # action-marker gate before the continuation path is reached.
+        "смотр",
+        "гляж",
+        "ищу",
+        "чита",
+        "открыва",
+        "беру",
+        "хожу",
+        "захожу",
+        "сверя",
+        "слуша",
+        "выясня",
+        "уточня",
         "execute_code",
         "write_file",
         "файл",
