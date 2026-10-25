@@ -157,7 +157,19 @@ def _verification_snapshot(
     session_id: str | None,
     changed_paths: list[str],
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """Return ``(status, facts)`` for the first edited workspace needing proof."""
+    """Return ``(status, facts)`` for the first edited workspace needing proof.
+
+    oct25: the workspace row is a *ledger*, not an ownership claim. A single
+    ``verification_state`` row per (session, root) is overwritten by whichever
+    evidence was recorded last, so one row can carry another project's run
+    (the recurring "124 passed, 122 skipped from /root/family-budget-bot"
+    attribution while the edited workspace's own suite was green). Decide per
+    changed path instead: a path is settled only when the latest passing event
+    for THIS root actually covers it, i.e. the event's verified snapshot names
+    the path and the file's current version still matches. When coverage
+    cannot be established, stay unverified ("передоказать лучше, чем
+    поверить").
+    """
     try:
         from agent.coding_context import project_facts_for
         from agent.verification_evidence import verification_status
@@ -170,12 +182,87 @@ def _verification_snapshot(
         if not facts:
             continue
         status = verification_status(session_id=session_id, cwd=cwd)
+        root = str(status.get("root") or facts.get("root") or "")
+        scoped = [p for p in changed_paths if _path_belongs_to_root(p, root)]
+        if scoped:
+            uncovered = _uncovered_paths(status, scoped)
+            if uncovered:
+                # Fail closed: the row may carry another project's run, so
+                # report the paths this evidence does NOT cover.
+                status = dict(status)
+                status["status"] = "stale" if status.get("evidence") else "unverified"
+                status["uncovered_paths"] = uncovered
         snapshot = (status, facts)
         if first_snapshot is None:
             first_snapshot = snapshot
         if str(status.get("status") or "unverified") != "passed":
             return snapshot
     return first_snapshot
+
+
+def _path_belongs_to_root(path: str, root: str) -> bool:
+    """Whether ``path`` sits inside ``root`` (cheap, no IO)."""
+    if not root:
+        return False
+    try:
+        return os.path.commonpath([os.path.realpath(path), os.path.realpath(root)]) == os.path.realpath(root)
+    except (ValueError, OSError):
+        return False
+
+
+def _result_has_verified_snapshot(result: Optional[dict[str, Any]]) -> bool:
+    """Whether a recorded run bound its success to file versions.
+
+    Ad-hoc verification (a throwaway script with no suite behind it) proves the
+    workspace only in the weak sense the ledger always granted it: it runs at
+    the workspace root and settles the turn without naming individual files.
+    Distinguishing the two matters, because a path-scoped proof must NOT let
+    such a run cover arbitrary files it never touched.
+    """
+    if not isinstance(result, dict):
+        return False
+    return bool(result.get("verified_paths"))
+
+
+def _uncovered_paths(status: dict[str, Any], paths: list[str]) -> list[str]:
+    """Which of ``paths`` the row's passing evidence does NOT cover.
+
+    Reuses the ledger's own version binding: ``verification_status`` already
+    downgrades to ``stale`` when a verified file changed on disk, so a
+    ``passed`` row means its snapshot matched at read time. What it does NOT
+    guarantee is that the snapshot names *these* paths — an unrelated
+    project's run satisfies the row just as well. Require the paths to be
+    present in the snapshot, else they stay unproven.
+
+    Exception: a run that recorded no snapshot at all (ad-hoc verification
+    script, no suite) is not foreign evidence — it is workspace-scoped proof,
+    and the pre-oct25 contract settles the turn with it. Treat it as covering
+    the paths rather than inventing a regression for suite-less workspaces.
+    """
+    from agent.verification_evidence import verified_paths_for_row
+
+    if not isinstance(status, dict):
+        return list(paths)
+    evidence = status.get("evidence")
+    if isinstance(evidence, dict) and evidence.get("kind") == "ad_hoc":
+        return []
+    try:
+        verified = verified_paths_for_row(status)
+    except Exception:
+        return list(paths)
+    if not verified:
+        # No snapshot recorded at all: nothing proves these paths ran.
+        return list(paths)
+    missing: list[str] = []
+    for path in paths:
+        try:
+            resolved = os.path.realpath(path)
+        except OSError:
+            missing.append(path)
+            continue
+        if resolved not in verified:
+            missing.append(path)
+    return missing
 
 
 def _format_changed_paths(paths: list[str]) -> str:

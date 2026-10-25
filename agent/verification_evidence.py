@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shlex
 import sqlite3
@@ -259,11 +260,17 @@ def _exit_status_is_attributable(
     if any(operator in {"||", "|"} for operator in operators):
         # MODEB_PIPE_TAIL_EVIDENCE_OCT24: a pipeline's exit status belongs to
         # its LAST command, so `pytest | tail` alone proves nothing about the
-        # test. But the CALLER may pass a stronger, independent proof — the
-        # parsed output — via ``output_proves_status``. Keep the operator gate
-        # strict and let that proof override it, so `pytest -q | tail -2` whose
-        # tail reads "1233 passed" still records evidence while `... | tail`
-        # of a failing run cannot.
+        # test. The CALLER may pass a stronger, independent proof — the parsed
+        # output — via ``output_proves_status``.
+        #
+        # oct25: that override must apply to real pipes ONLY. For ``||`` the
+        # status belongs to an *alternative command* ('pytest || true'), which
+        # the output summary can never compensate for — allowing it re-opened
+        # the masking hole (a failing run whose output still ends in
+        # "1 passed" being filed as proof). Masking an exit status is a
+        # deliberate operator decision, so only a genuine ``|`` qualifies.
+        if any(operator == "||" for operator in operators):
+            return False
         return bool(output_proves_status)
     if len(sequence) == 1:
         return True
@@ -917,7 +924,8 @@ def verification_status(
         with _transaction() as conn:
             state = conn.execute(
                 """
-                SELECT last_event_id, last_edit_at, changed_paths_json, verified_paths_json
+                SELECT session_id, last_event_id, last_edit_at, changed_paths_json,
+                       verified_paths_json
                 FROM verification_state
                 WHERE session_id = ? AND root = ?
                 """,
@@ -932,11 +940,48 @@ def verification_status(
                     "changed_paths": [],
                 }
             event = None
+            versions_source = state["verified_paths_json"]
             if state["last_event_id"] is not None:
                 event = conn.execute(
                     "SELECT * FROM verification_events WHERE id = ?",
                     (state["last_event_id"],),
                 ).fetchone()
+
+            # oct25: a workspace's verification state is not owned by whichever
+            # session happens to ask. Before, the row was keyed strictly on
+            # (session_id, root), so an interactive session that edited a file
+            # stayed 'stale' forever even after a cron session re-ran the same
+            # suite green in the same workspace — the recurring "stale pytest
+            # from /root/family-budget-bot" report. Adopt the newest passing
+            # evidence recorded for this root by any session, but only when it
+            # is NEWER than our own last edit (a later edit still invalidates).
+            if state["last_edit_at"] is not None or event is None:
+                rival = conn.execute(
+                    """
+                    SELECT e.* FROM verification_events e
+                    JOIN verification_state s ON s.last_event_id = e.id
+                    WHERE s.root = ? AND s.session_id <> ?
+                      AND e.status = 'passed'
+                      AND (? IS NULL OR e.created_at > ?)
+                    ORDER BY e.created_at DESC
+                    LIMIT 1
+                    """,
+                    (root, sid, state["last_edit_at"], state["last_edit_at"]),
+                ).fetchone()
+                if rival is not None and (
+                    event is None or rival["created_at"] > event["created_at"]
+                ):
+                    event = rival
+                    # The adopted evidence carries the digests ITS session
+                    # verified; re-checking against our own (older) snapshot
+                    # would fail closed on files we never re-ran.
+                    rival_state = conn.execute(
+                        "SELECT verified_paths_json FROM verification_state "
+                        "WHERE session_id = ? AND root = ?",
+                        (rival["session_id"], root),
+                    ).fetchone()
+                    if rival_state is not None:
+                        versions_source = rival_state["verified_paths_json"]
 
     changed_paths: list[str] = []
     try:
@@ -960,7 +1005,7 @@ def verification_status(
         status = evidence["status"]
     if status == "passed":
         try:
-            versions = json.loads(state["verified_paths_json"] or "null")
+            versions = json.loads(versions_source or "null")
             if not isinstance(versions, dict) or any(
                 not isinstance(version, str) or _path_version(path) != version
                 for path, version in versions.items()
@@ -974,4 +1019,29 @@ def verification_status(
         "root": root,
         "session_id": sid,
         "changed_paths": changed_paths,
+        # oct25: expose the snapshot the passing evidence actually bound to, so
+        # callers can tell WHICH paths this run proved instead of trusting the
+        # row's status to mean "this workspace is verified".
+        "verified_paths": sorted(json.loads(versions_source or "{}")) if versions_source else [],
     }
+
+
+def verified_paths_for_row(status: dict[str, Any] | None) -> set[str]:
+    """Resolved paths a recorded passing snapshot covered.
+
+    ``verification_status`` returns ``verified_paths`` already filtered to the
+    snapshot whose versions still match on disk. Anything absent from it was
+    never proven by that run, even when the row reads ``passed``.
+    """
+    if not isinstance(status, dict):
+        return set()
+    raw = status.get("verified_paths") or []
+    resolved: set[str] = set()
+    for path in raw:
+        if not isinstance(path, str):
+            continue
+        try:
+            resolved.add(os.path.realpath(path))
+        except OSError:
+            continue
+    return resolved
