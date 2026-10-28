@@ -2295,6 +2295,19 @@ def repair_state_db_schema(db_path: Path, *, backup: bool = True) -> Dict[str, A
     Returns a report dict: ``{repaired: bool, strategy: str|None,
     backup_path: str|None, error: str|None}``.
     """
+    if os.environ.get("HERMES_ALLOW_LIVE_FTS_REBUILD", "0") != "1":
+        msg = (
+            "automatic state.db schema/FTS repair is disabled in the live runtime; "
+            "use an offline verified copy with explicit maintenance approval"
+        )
+        logger.error("state.db repair refused: %s", msg)
+        return {
+            "repaired": False,
+            "strategy": None,
+            "backup_path": None,
+            "error": msg,
+        }
+
     report: Dict[str, Any] = {
         "repaired": False,
         "strategy": None,
@@ -4007,8 +4020,22 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # SQLite build — some surface it as InterfaceError, which lives
         # OUTSIDE DatabaseError and escaped the retry net entirely on
         # attempt 0 — so the check is message-scoped, not class-scoped.
+        #
+        # SQLite >= 3.5x (Hermes bundles 3.53.1) surfaces the SAME contended
+        # WAL append as "returned NULL without setting an exception". That
+        # spelling escaped this predicate and hard-failed legitimate turns as
+        # session_persistence_failed:unknown — which `hermes doctor` reports
+        # as healthy, pointing operators at disk/corruption that isn't the
+        # problem. Both spellings are the same transient family (upstream:
+        # hermes-agent #85079 / PR #85065).
+        _TRANSIENT_APPEND_MARKERS = (
+            "no more rows available",
+            "returned null without setting an exception",
+        )
+
         def _is_no_more_rows(exc: sqlite3.Error) -> bool:
-            return "no more rows available" in str(exc).lower()
+            msg = str(exc).lower()
+            return any(marker in msg for marker in _TRANSIENT_APPEND_MARKERS)
 
         while True:
             try:
@@ -4226,6 +4253,16 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         every append; after the in-place rebuild the same append succeeds and
         search works again.
         """
+        # Production safety: never run a multi-gigabyte FTS rebuild inside the
+        # live gateway unless explicitly enabled for a controlled maintenance
+        # window. On corruption, the caller falls through to fail-open FTS
+        # detachment so canonical message writes remain available.
+        if os.environ.get("HERMES_ALLOW_LIVE_FTS_REBUILD", "0") != "1":
+            logger.error(
+                "state.db FTS corruption detected; live rebuild is disabled; "
+                "detaching FTS and continuing canonical writes"
+            )
+            return False
         if self._fts_runtime_rebuild_attempted:
             return False
         if not self._fts_enabled:
@@ -11243,6 +11280,60 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 (session_id, platform_message_id),
             )
             return cursor.fetchone() is not None
+
+    # OCT15_PMID_STAMP: the agent flush (_flush_messages_to_session_db) writes
+    # the user row WITHOUT platform_message_id — only the gateway path stamps it
+    # (OCT14_PMID_DEDUP), and that path is skipped when agent_persisted=True
+    # (skip_db). Result: platform_message_id stayed NULL for ~100% of rows, so
+    # has_platform_message_id() never matched and a re-injected/retried turn was
+    # persisted again as a brand-new task — the "#third lap" loop.
+    # This stamps the id onto the newest user row of the turn after the fact
+    # (UPDATE, never INSERT): no duplicate row for #860, and the dedupe index
+    # starts matching. Idempotent — a second call with the same id is a no-op.
+    def stamp_platform_message_id(
+        self, session_id: str, platform_message_id: str, content: str | None = None
+    ) -> bool:
+        """Attach platform_message_id to the newest user row of a session.
+
+        Returns True when a row was updated. When ``content`` is given the row
+        must also match that content (guards against stamping an unrelated row
+        when the transcript moved on). Skips silently when the id is already
+        present on the session (nothing to do).
+        """
+        pmid = str(platform_message_id)
+        with self._lock:
+            # Already stamped somewhere in this session? nothing to do.
+            if self._conn.execute(
+                "SELECT 1 FROM messages "
+                "WHERE session_id = ? AND platform_message_id = ? LIMIT 1",
+                (session_id, pmid),
+            ).fetchone() is not None:
+                return False
+            if content is not None:
+                row = self._conn.execute(
+                    "SELECT id FROM messages WHERE session_id = ? AND role = 'user' "
+                    "AND content = ? AND (platform_message_id IS NULL) "
+                    "ORDER BY id DESC LIMIT 1",
+                    (session_id, content),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT id FROM messages WHERE session_id = ? AND role = 'user' "
+                    "AND (platform_message_id IS NULL) "
+                    "ORDER BY id DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+            if row is None:
+                return False
+            self._conn.execute(
+                "UPDATE messages SET platform_message_id = ? WHERE id = ?",
+                (pmid, row[0]),
+            )
+            try:
+                self._conn.commit()
+            except Exception:
+                logger.debug("stamp_platform_message_id commit failed", exc_info=True)
+            return True
 
     # =========================================================================
     # Export and cleanup
