@@ -176,9 +176,13 @@ def enqueue(*, session_key: str, text: str, source: dict[str, Any],
                 _pmid = safe_metadata.get("queue_platform_message_id")
             if _pmid is None and isinstance(safe_source, dict):
                 _pmid = safe_source.get("message_id")
+            # HANDOFF_PATCH_NOV17_RECONCILE_DELIVERED: без created_at у элемента
+            # нет возраста, и сверка с транскриптом не может отличить свежий
+            # pending от давно отвеченного.
             item = {"id": item_id, "session_key": session_key,
                     "text": text, "source": safe_source,
-                    "metadata": safe_metadata}
+                    "metadata": safe_metadata,
+                    "created_at": time.time()}
             if _pmid is not None:
                 item["platform_message_id"] = str(_pmid)
             items.append(item)
@@ -355,6 +359,139 @@ def mark_served(
     return changed
 
 
+# HANDOFF_PATCH_NOV17_RECONCILE_DELIVERED
+# Счётчик «(N still to answer)» читается из durable spool и считает всё, у чего
+# нет served_at. Элемент, чей ответ уже ушёл в транскрипт, оставался там
+# навсегда: enqueue ставил запись, а settle-ветка срабатывала только на пути
+# «dequeued top-level turn» — сообщение, доставленное как обычный ход, из
+# spool не забиралось. Живой замер nov17: 17 таких записей в одной DM при 105
+# корректно закрытых.
+#
+# Сверка идёт по ТРАНСКРИПТУ, а не по счётчикам: ищем user-строку с текстом
+# элемента (в БД он хранится с префиксом "[Replying to: ...]"), затем строку
+# assistant после неё в той же сессии. Оба запроса идут по PK (range scan), не
+# полным сканом 3-миллионной таблицы.
+_LAST_RECONCILE: float = 0.0
+RECONCILE_THROTTLE_S: float = 30.0
+RECONCILE_MIN_AGE_S: float = 45.0
+RECONCILE_WINDOW_ROWS: int = 30000
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def reconcile_delivered(
+    session_key: str,
+    *,
+    min_age_s: float = RECONCILE_MIN_AGE_S,
+    force: bool = False,
+) -> int:
+    """Mark spool items whose answer is already in the transcript as served.
+
+    Returns the number of items reconciled. Fail-closed: any error (missing DB,
+    locked file, unexpected schema) returns 0 and never unserves an item.
+    """
+    global _LAST_RECONCILE
+    now = time.time()
+    if not force and now - _LAST_RECONCILE < RECONCILE_THROTTLE_S:
+        return 0
+    _LAST_RECONCILE = now
+    try:
+        items = [
+            x for x in _read()
+            if isinstance(x, dict)
+            and str(x.get("session_key")) == str(session_key)
+            and not x.get("served_at")
+            and str(x.get("text") or "").strip()
+            and now - float(x.get("created_at") or 0.0) >= min_age_s
+        ]
+    except Exception:
+        return 0
+    if not items:
+        return 0
+    import sqlite3
+    from hermes_constants import get_hermes_home
+
+    db_path = get_hermes_home() / "state.db"
+    if not db_path.exists():
+        return 0
+    done = 0
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    except Exception:
+        return 0
+    try:
+        con.execute("PRAGMA busy_timeout=3000")
+        row = con.execute("SELECT MAX(id) FROM messages").fetchone()
+        high = int(row[0] or 0)
+        low = max(0, high - RECONCILE_WINDOW_ROWS)
+        # Два одинаковых текста в очереди ("доделай всё" дважды) — два разных
+        # ответа: раздаём совпадения по одному, от раннего к позднему.
+        used: dict[str, set[int]] = {}
+        for item in items:
+            text = str(item.get("text") or "").strip()
+            # Транскрипт хранит текст в КОНЦЕ строки (перед ним может стоять
+            # префикс "[Replying to: ...]"), поэтому anchored LIKE по хвосту,
+            # а не подстрока в середине: иначе "делай" находил бы более позднее
+            # "доделай всё, что осталось" и помечал не тот элемент.
+            needle = _like_escape(text[-180:])
+            try:
+                hits = con.execute(
+                    "SELECT id, session_id FROM messages "
+                    "WHERE id >= ? AND role = 'user' AND content LIKE ? ESCAPE '\\' "
+                    "ORDER BY id ASC LIMIT 20",
+                    (low, f"%{needle}"),
+                ).fetchall()
+            except Exception:
+                continue
+            seen = used.setdefault(text, set())
+            hit = next((h for h in hits if int(h[0]) not in seen), None)
+            if not hit:
+                continue
+            seen.add(int(hit[0]))
+            # HANDOFF_PATCH_NOV20_RECONCILE_BOUNDARY: the answer must arrive
+            # BEFORE the user's NEXT message.  Without an upper bound any later
+            # answer in the same session satisfied `id > uid`, so a batch of
+            # prompts got closed by an answer that belonged to the LAST one:
+            # 2026-11-20 10:14:27, 21 items closed in one tick, 14 of them by an
+            # answer to a different prompt (e.g. "посмотри апстрим моста" sat
+            # unanswered while the reply discussed agent.mukhach.com).  A prompt
+            # whose next user message precedes any answer was interrupted, not
+            # answered: fail closed and leave it for an explicit ack.
+            try:
+                nxt = con.execute(
+                    "SELECT MIN(id) FROM messages "
+                    "WHERE session_id = ? AND role = 'user' AND id > ?",
+                    (hit[1], hit[0]),
+                ).fetchone()
+            except Exception:
+                continue
+            upper = int(nxt[0]) if nxt and nxt[0] is not None else None
+            try:
+                answered = con.execute(
+                    "SELECT 1 FROM messages WHERE session_id = ? AND role = 'assistant' "
+                    "AND id > ? AND (? IS NULL OR id < ?) "
+                    "AND content IS NOT NULL AND length(content) > 0 "
+                    "AND coalesce(finish_reason, '') IN ('stop', 'length', 'end_turn') LIMIT 1",
+                    (hit[1], hit[0], upper, upper),
+                ).fetchone()
+            except Exception:
+                answered = None
+            if not answered:
+                continue
+            if mark_served(
+                str(item.get("id")),
+                reason="reconciled_delivered_transcript",
+                exit_reason="transcript_has_answer",
+                session_id=str(hit[1] or session_key),
+            ):
+                done += 1
+    finally:
+        con.close()
+    return done
+
+
 def is_served(item_id: str | None) -> bool:
     """True when the durable item is recorded as already delivered."""
     if not item_id:
@@ -379,6 +516,30 @@ _SERVED_EXIT_PREFIXES = (
     "partial_stream_recovery",
 )
 
+# nov16: a delivered answer under an UNCLASSIFIED exit must not pin the item
+# forever.  The loop initialises ``_turn_exit_reason = "unknown"`` and only
+# overwrites it on the paths it knows about, so a turn that delivered real text
+# through any other break path leaves "unknown" (or None when finalize_turn was
+# bypassed) in the result.  Measured on the live spool: 10 of 105 items were
+# stuck with a delivered answer, and the gateway log carried 171
+# "produced no ackable result" warnings for exactly this shape.
+#
+# These values stay OUT of _SERVED_EXIT_PREFIXES on purpose: they are not proof
+# of delivery by themselves, they are only allowed once the result has already
+# passed every delivery check (completed, no failure, no interrupt, non-empty
+# final_response, not a retryable provider error).  Acknowledging them would
+# DELETE the evidence, so they route to mark_served instead — the entry stays
+# as an audit trail and stops counting as undone work.
+_UNCLASSIFIED_EXIT_REASONS = frozenset({"", "unknown", "none", "null"})
+# nov16 (HANDOFF_PATCH_NOV16_CLASSIFY_EXIT): the loop can now LABEL the
+# delivered-under-an-unlabelled-exit case instead of leaving "unknown"
+# (turn_finalizer.classify_unclassified_exit).  That label is still this same
+# class -- locally inferred, not a provider signal -- so it routes to
+# mark_served like its unlabelled ancestors and keeps the audit trail.  Without
+# this entry the classified value would match NEITHER the served prefixes nor
+# the unclassified set and the item would hang exactly as before.
+_UNDECLARED_DELIVERY_REASON = "delivered_unclassified_exit"
+
 
 def queued_turn_served(result: Any) -> bool:
     """True when a queued turn delivered a real answer under an anomalous exit.
@@ -396,8 +557,58 @@ def queued_turn_served(result: Any) -> bool:
     if not str(result.get("final_response") or "").strip():
         return False
     reason = str(result.get("turn_exit_reason") or "")
-    return reason.startswith(_SERVED_EXIT_PREFIXES)
+    if reason.startswith(_SERVED_EXIT_PREFIXES):
+        return True
+    # nov16: unclassified exit with a delivered answer.  Every delivery check
+    # above already passed, so the only thing missing is a proven exit reason —
+    # which is a diagnostics gap in the loop, not evidence of non-delivery.
+    #
+    # Two extra guards, because this branch is the one that could hide a real
+    # failure behind a plausible-looking answer:
+    #   * ``partial`` must be explicitly False, not merely falsy — a partial
+    #     stream means the user saw a fragment, not the answer.
+    #   * ``completed`` must be explicitly True.  ``None`` means the finalizer
+    #     never reached a verdict, and guessing "delivered" there would silence
+    #     exactly the case the durable ledger exists to protect.
+    if result.get("partial") is not False:
+        return False
+    if result.get("completed") is not True:
+        return False
+    if reason.strip().lower() == _UNDECLARED_DELIVERY_REASON:
+        return True
+    return reason.strip().lower() in _UNCLASSIFIED_EXIT_REASONS
 # --- /HANDOFF_PATCH_SEP15_SERVED_LEDGER ------------------------------------
+
+# HANDOFF_PATCH_NOV21_PENDING_REASON: name the gate, don't guess it.
+# ``produced no ackable result; keeping pending`` fired 240 times in the live
+# gateway log (measured 2026-11-21 over /root/.hermes/logs/gateway.log) and
+# never said WHICH of the four settle predicates rejected the result.  Every
+# triage therefore started by guessing between ``completed``, ``interrupted``,
+# ``partial`` and ``turn_exit_reason``.  This returns the first failing gate in
+# the same order the settle branch evaluates them, so the next live occurrence
+# names its own cause instead of requiring a code read.
+def queued_turn_pending_reason(result: Any) -> str:
+    """Return the predicate that keeps a queued result pending (diagnostic)."""
+    if not isinstance(result, dict):
+        return f"not_a_dict({type(result).__name__})"
+    if queued_turn_should_retry(result):
+        return "provider_error"
+    if queued_turn_succeeded(result):
+        return "succeeded"
+    if queued_turn_served(result):
+        return "served"
+    if result.get("failed"):
+        return f"failed={result.get('failed')!r}"
+    if result.get("interrupted") is True:
+        return "interrupted"
+    if not str(result.get("final_response") or "").strip():
+        return "empty_final_response"
+    if result.get("partial") is not False:
+        return f"partial={result.get('partial')!r}"
+    if result.get("completed") is not True:
+        return f"completed={result.get('completed')!r}"
+    return f"exit_reason={str(result.get('turn_exit_reason') or '')!r}"
+
 
 def pending() -> list[dict[str, Any]]:
     with _LOCK:
@@ -519,6 +730,23 @@ def carry_over_requeue(runner: Any, items: list[dict[str, Any]]) -> int:
                 continue
             metadata = dict(item.get("metadata") or {})
             metadata["queue_id"] = str(item.get("id"))
+            # NOV22_CARRYOVER_PMID: carry_over_requeue injected a live event
+            # WITHOUT the durable platform message id, while restore_into_runner
+            # (the restart path) does attach it.  That asymmetry is why a
+            # carried-over turn persisted its user row with no
+            # platform_message_id and `q-spool-served-reconcile --classify`
+            # could never prove delivery for it: live evidence came back
+            # "pm-якоря нет в транскрипте: platform_message_id не пишется у
+            # user-строк" (measured: 14 of 15 unserved items, only the one with
+            # no pmid at all reported a different reason).  Same fallback chain
+            # as the restore path so both entry points stamp the same id.
+            _co_pmid = item.get("platform_message_id")
+            if _co_pmid is None:
+                _co_pmid = metadata.get("queue_reply_anchor") or getattr(
+                    source, "message_id", None
+                )
+            if _co_pmid is not None:
+                metadata["queue_platform_message_id"] = str(_co_pmid)
             anchor = metadata.get("queue_reply_anchor")
             if anchor is None:
                 anchor = getattr(source, "message_id", None)
