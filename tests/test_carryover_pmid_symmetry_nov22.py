@@ -43,13 +43,74 @@ import sys
 
 import pytest
 
+import hermes_constants
+
+
+LIVE_HOME = pathlib.Path("/root/.hermes")
+LIVE_GUARDED = (
+    LIVE_HOME / "queued_prompts.json",
+    LIVE_HOME / "queued_prompts.audit.jsonl",
+    LIVE_HOME / "state" / "queue-aging-watchdog-state.json",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_production_writes():
+    """Fingerprint the live ledger before and after every test in this file.
+
+    The HERMES_DIR typo proved that a passing test can still be a production
+    incident: all five assertions were green while five fake rows landed in the
+    real queue.  This guard makes that class of failure loud instead of silent.
+    """
+    before = {}
+    for p in LIVE_GUARDED:
+        try:
+            before[p] = (p.stat().st_mtime_ns, p.stat().st_size)
+        except OSError:
+            before[p] = None
+    yield
+    changed = []
+    for p in LIVE_GUARDED:
+        try:
+            after = (p.stat().st_mtime_ns, p.stat().st_size)
+        except OSError:
+            after = None
+        if after != before[p]:
+            changed.append(str(p))
+    assert not changed, "TEST LEAKED INTO PRODUCTION QUEUE STATE: %s" % changed
+
 
 def _spool_module(tmp_path, monkeypatch):
-    """Import the real spool module with HERMES_DIR redirected to a sandbox."""
+    """Import the real spool module with the Hermes home redirected to a sandbox.
+
+    HERMES-HOME-NOT-DIR (nov22): the variable is ``HERMES_HOME``.  An earlier
+    revision of this file set ``HERMES_DIR``, which nothing reads -- so the
+    module resolved the real ``/root/.hermes`` and ``requeue_items`` persisted
+    five synthetic items (``aaaa...``..``eeee...``) into the LIVE ledger.
+    Measured after the leak: 5 fake unserved rows in
+    ``/root/.hermes/queued_prompts.json``, all aged ~498713h because their
+    ``created_at`` was a test constant.  They were closed through
+    ``q_outcome.py close-batch`` with the leak recorded as evidence.
+
+    Both names are set: ``HERMES_HOME`` because that is what
+    ``hermes_constants._hermes_home_from_env`` reads, and ``HERMES_DIR``
+    because older call sites and helper scripts still look at it.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_DIR", str(tmp_path))
     mod_name = "gateway.queued_prompt_spool"
     sys.modules.pop(mod_name, None)
-    return importlib.import_module(mod_name)
+    mod = importlib.import_module(mod_name)
+    # The module may already be imported by another test in the same process;
+    # reimport does not guarantee a fresh path resolution, so assert instead of
+    # assuming.  A silent mismatch here is exactly what leaked last time.
+    resolved = hermes_constants.get_hermes_home()
+    assert pathlib.Path(resolved) == tmp_path, (
+        "spool module did not honour the sandbox home: resolved %r, expected %r. "
+        "Refusing to run: a test that writes to the live ledger is worse than no test."
+        % (resolved, tmp_path)
+    )
+    return mod
 
 
 class _Adapter:
