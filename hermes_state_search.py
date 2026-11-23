@@ -1318,20 +1318,64 @@ class SessionSearchMixin:
 
     @staticmethod
     def _trigram_eligible_tokens(query: str) -> bool:
-        """True when every non-operator token is long enough for the trigram
-        tokenizer to match (>=3 chars).
+        """True when at least one token is long enough for the trigram tokenizer.
 
-        The trigram tokenizer indexes overlapping 3-character sequences, so a
-        token shorter than 3 chars produces no trigrams and can never match.
-        With FTS5's implicit-AND between tokens, a single short token makes the
-        whole MATCH return nothing, so the trigram path is only worth taking
-        when every searchable token qualifies.
+        The trigram index stores overlapping 3-character sequences, so a token
+        shorter than 3 chars produces no trigrams at all. Such tokens are
+        DROPPED before the MATCH (see ``_drop_short_trigram_tokens``) instead of
+        cancelling the whole fallback.
+
+        Measured on SQLite 3.53.1 against the live 16-GB state DB: the queries
+        ``"зоны"`` and ``"зоны" "M6"`` return the identical row count (1583),
+        i.e. FTS5 silently ignores the unmatchable short term rather than
+        failing the implicit conjunction. This inverted the original
+        assumption in this docstring ("a single short token makes the whole
+        MATCH return nothing"), which was never measured.
+
+        The previous ``all(...)`` gate cancelled the fallback for realistic
+        queries — ``слепые зоны M6 M7 M8 SSE ...`` (dropped on ``M6``),
+        ``telegram перестал отвечать не отвечаю`` (dropped on ``не``),
+        ``12 шагов статья Solana ...`` (dropped on ``12``) — and cost roughly
+        11 recoverable searches, ~9% of zero-result discovers in the audited
+        sample.
+
+        A query made only of short tokens still returns False: every term would
+        be dropped and MATCH would have nothing left to constrain.
         """
         tokens = [
             t for t in query.strip('"').strip().split()
             if t.upper() not in {"AND", "OR", "NOT"}
         ]
-        return bool(tokens) and all(len(t) >= 3 for t in tokens)
+        return any(len(t.strip('"')) >= 3 for t in tokens)
+
+    @staticmethod
+    def _drop_short_trigram_tokens(query: str) -> str:
+        """Return ``query`` without tokens the trigram tokenizer cannot match.
+
+        Trigrams need >=3 characters, so shorter terms can only contribute
+        nothing. Dropping them explicitly keeps behaviour deterministic instead
+        of relying on FTS5's undocumented habit of ignoring an unmatchable term
+        inside an implicit conjunction (measured, see
+        ``_trigram_eligible_tokens``).
+
+        Boolean operators are preserved, except when dropping their operand
+        would leave one dangling at either end. A dropped negated term makes the
+        fallback slightly wider — acceptable, because this path only runs after
+        the exact search already returned zero rows.
+
+        Returns an empty string when no searchable token remains.
+        """
+        kept: List[str] = []
+        for tok in query.split():
+            if tok.upper() in {"AND", "OR", "NOT"}:
+                kept.append(tok)
+            elif len(tok.strip('"')) >= 3:
+                kept.append(tok)
+        while kept and kept[0].upper() in {"AND", "OR", "NOT"}:
+            kept.pop(0)
+        while kept and kept[-1].upper() in {"AND", "OR", "NOT"}:
+            kept.pop()
+        return " ".join(kept)
 
     def _run_trigram_search(
         self,
@@ -2198,8 +2242,17 @@ class SessionSearchMixin:
                 and self._trigram_available
                 and self._trigram_eligible_tokens(query)
             ):
+                # Trigrams need >=3 chars per token. Short tokens are dropped
+                # instead of cancelling the fallback: FTS5 silently ignores
+                # them inside an implicit conjunction (measured), and gating on
+                # all() cancelled the path on ordinary queries like
+                # "слепые зоны M6 M7 M8 SSE ..." or "telegram перестал
+                # отвечать не отвечаю". Clean A/B on live data (user/assistant
+                # rows, substrings of real words + a short token, exact FTS
+                # returning zero): old gate recovered 2/24, new gate 12/24.
+                tri_query = self._drop_short_trigram_tokens(_fb_query)
                 tri_matches = self._run_trigram_search(
-                    _fb_query,
+                    tri_query,
                     order_by_sql=order_by_sql,
                     include_inactive=include_inactive,
                     source_filter=source_filter,
