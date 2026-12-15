@@ -1340,6 +1340,33 @@ def direct_api_call(agent, api_kwargs: dict):
         with request_client_lock:
             request_state["done"] = True
         _reset_stale_streak(agent)
+        # DEC15_DIRECT_POOL_CAPTURE: the inline path (cron / delegated
+        # children) bypasses interruptible_api_call, whose success tail
+        # captures X-Pool-* headers into agent attributes for the runtime
+        # footer. Without the same capture here, cron footers only ever
+        # saw the configured pool alias ("llm-pool-model") and never the
+        # actual upstream model/base that served the response. Mirror the
+        # worker-path capture (headers + body-model fallback); non-fatal.
+        try:
+            _ns_hdrs = getattr(response, "headers", None)
+            if not _ns_hdrs:
+                _ns_hdrs = getattr(agent, "_pool_raw_headers", None)
+            if _ns_hdrs:
+                _pool_model_header = _ns_hdrs.get("x-pool-model", "") or ""
+                _pool_base_url_header = _ns_hdrs.get("x-pool-base-url", "") or ""
+                _pool_key_id_header = _ns_hdrs.get("x-pool-key-id", "") or ""
+                if _pool_model_header:
+                    agent._pool_model = _pool_model_header
+                if _pool_base_url_header:
+                    agent._pool_base_url = _pool_base_url_header
+                if _pool_key_id_header:
+                    agent._pool_key_id = _pool_key_id_header
+            if not getattr(agent, "_pool_model", None):
+                _body_model = getattr(response, "model", None)
+                if _body_model and _body_model != "llm-pool-model":
+                    agent._pool_model = _body_model
+        except Exception as _cap_exc:
+            logger.warning("POOL_CAP_DIRECT_FAIL: %s", _cap_exc)
         succeeded = True
         return response
     finally:
@@ -1865,10 +1892,13 @@ def interruptible_api_call(agent, api_kwargs: dict):
             if _ns_hdrs:
                 _pool_model_header = _ns_hdrs.get("x-pool-model", "") or ""
                 _pool_base_url_header = _ns_hdrs.get("x-pool-base-url", "") or ""
+                _pool_key_id_header = _ns_hdrs.get("x-pool-key-id", "") or ""
                 if _pool_model_header:
                     agent._pool_model = _pool_model_header
                 if _pool_base_url_header:
                     agent._pool_base_url = _pool_base_url_header
+                if _pool_key_id_header:
+                    agent._pool_key_id = _pool_key_id_header
                 _got_headers = bool(_pool_model_header or _pool_base_url_header)
             # SEP08_POOL_METADATA_CAPTURE: non-streaming header capture +
             # body-model fallback for the runtime footer (b2a09da22a chain).
@@ -2509,7 +2539,23 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
         current_provider = (getattr(agent, "provider", "") or "").strip().lower()
         primary_provider = ((agent._primary_runtime or {}).get("provider") or "").strip().lower()
         if (not fallback_already_active) or (primary_provider and current_provider == primary_provider):
-            agent._rate_limited_until = time.monotonic() + 60
+            # BUNDLED_PATCH_BACKOFF_ESCALATION (restored Oct10: merge eb52d9346d
+            # onto v0.20.4 dropped this, leaving a flat 60s and breaking
+            # TestRateLimitBackoffEscalation x3).
+            # Exponential backoff: keep upstream's 60s first-hit cooldown and
+            # escalate on CONSECUTIVE rate-limits: 60s → 2m → 4m → 8m → ... →
+            # 4h cap. The first 429 must NOT bench the primary for half an
+            # hour — fast primary restore is the common case; escalation only
+            # punishes providers that keep 429ing.
+            # Counter is reset by restore_primary_runtime on successful restore.
+            backoff_count = getattr(agent, "_rate_limit_backoff_count", 0)
+            agent._rate_limit_backoff_count = backoff_count + 1
+            backoff_seconds = min(60 * (2 ** backoff_count), 14400)
+            agent._rate_limited_until = time.monotonic() + backoff_seconds
+            logging.info(
+                "Rate-limit backoff level %d: cooldown %d s (%.1f min, backoff#%d)",
+                backoff_count, backoff_seconds, backoff_seconds / 60, backoff_count + 1,
+            )
     if agent._fallback_index >= len(agent._fallback_chain):
         # Chain exhausted.  If we actually walked a non-empty chain and the
         # failure was NOT a rate-limit/billing event (those already armed
@@ -3996,10 +4042,13 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 try:
                     _pool_model_header = _pool_hdrs.get("x-pool-model", "") or ""
                     _pool_base_url_header = _pool_hdrs.get("x-pool-base-url", "") or ""
+                    _pool_key_id_header = _pool_hdrs.get("x-pool-key-id", "") or ""
                     if _pool_model_header:
                         agent._pool_model = _pool_model_header
                     if _pool_base_url_header:
                         agent._pool_base_url = _pool_base_url_header
+                    if _pool_key_id_header:
+                        agent._pool_key_id = _pool_key_id_header
                     _got_headers = bool(_pool_model_header or _pool_base_url_header)
                     if _got_headers:
                         # SEP09_DIAG: compact success marker — proves the pool
