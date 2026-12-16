@@ -357,9 +357,54 @@ def _payload_has_error_shape(payload: Any) -> bool:
     return False
 
 
+def _stream_delta_text(delta_content: Any) -> str:
+    """Flatten a streamed ``delta.content`` value to plain text.
+
+    HANDOFF_PATCH_DEC15_STREAM_DELTA_LIST_TEXT. OpenAI-compatible relays are
+    not uniform here: most send ``content`` as a string, but several emit the
+    multimodal block form ``[{"type": "text", "text": ...}, ...]`` (Anthropic
+    via OpenRouter, some local relays) and a few send a dict. The streaming
+    loop assumed ``str`` at three sites — ``"".join(content_parts)``,
+    ``_provider_stream_text_may_be_sse(delta.content)`` and the pending-text
+    accumulator — so one list-valued delta raised
+    ``AttributeError: 'list' object has no attribute 'lstrip'``, which the
+    conversation loop retried five times and then surfaced to the user as
+    "⚠️ Провайдер не отдал ответ" (live dec15: 132 occurrences in
+    errors.log, latest 21:36).
+
+    Non-text blocks are dropped rather than stringified: reasoning lives in
+    its own delta field, and rendering ``{'type': 'thinking', ...}`` into the
+    transcript would corrupt the reply.
+    """
+    if isinstance(delta_content, str):
+        return delta_content
+    if isinstance(delta_content, dict):
+        delta_content = [delta_content]
+    if isinstance(delta_content, (list, tuple)):
+        parts: list[str] = []
+        for block in delta_content:
+            if isinstance(block, str):
+                parts.append(block)
+                continue
+            if isinstance(block, dict):
+                block_type = str(block.get("type") or "").strip().lower()
+                if block_type in {"thinking", "reasoning", "redacted_thinking"}:
+                    continue
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+                continue
+            # Provider SDK objects (e.g. pydantic content parts) expose .text.
+            text = getattr(block, "text", None)
+            if isinstance(text, str):
+                parts.append(text)
+        return "".join(parts)
+    return ""
+
+
 def _provider_stream_text_may_be_sse(text: str) -> bool:
     """Return True while pending text still looks like an SSE control block."""
-    stripped = (text or "").lstrip()
+    stripped = _stream_delta_text(text).lstrip()
     if not stripped:
         return False
 
@@ -3096,7 +3141,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
             summary_response = agent._run_codex_stream(codex_kwargs)
             _ct_sum = agent._get_transport()
             _cnr_sum = _ct_sum.normalize_response(summary_response)
-            final_response = (_cnr_sum.content or "").strip()
+            final_response = _stream_delta_text(getattr(_cnr_sum, "content", None)).strip()
         else:
             summary_kwargs = {
                 "model": agent.model,
@@ -3179,7 +3224,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                     retry_count=0,
                 )
                 _summary_result = _tsum.normalize_response(summary_response, strip_tool_prefix=agent._is_anthropic_oauth)
-                final_response = (_summary_result.content or "").strip()
+                final_response = _stream_delta_text(getattr(_summary_result, "content", None)).strip()
             else:
                 summary_client = agent._ensure_primary_openai_client(
                     reason="iteration_limit_summary"
@@ -3190,7 +3235,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                     retry_count=0,
                 )
                 _summary_result = agent._get_transport().normalize_response(summary_response)
-                final_response = (_summary_result.content or "").strip()
+                final_response = _stream_delta_text(getattr(_summary_result, "content", None)).strip()
 
         if final_response:
             if "<think>" in final_response:
@@ -3211,7 +3256,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                 retry_response = agent._run_codex_stream(codex_kwargs)
                 _ct_retry = agent._get_transport()
                 _cnr_retry = _ct_retry.normalize_response(retry_response)
-                final_response = (_cnr_retry.content or "").strip()
+                final_response = _stream_delta_text(getattr(_cnr_retry, "content", None)).strip()
             elif agent.api_mode == "anthropic_messages":
                 _tretry = agent._get_transport()
                 _ant_kw2 = _tretry.build_kwargs(
@@ -3231,7 +3276,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                     retry_count=1,
                 )
                 _retry_result = _tretry.normalize_response(retry_response, strip_tool_prefix=agent._is_anthropic_oauth)
-                final_response = (_retry_result.content or "").strip()
+                final_response = _stream_delta_text(getattr(_retry_result, "content", None)).strip()
             else:
                 summary_kwargs = {
                     "model": agent.model,
@@ -3255,7 +3300,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                     retry_count=1,
                 )
                 _retry_result = agent._get_transport().normalize_response(summary_response)
-                final_response = (_retry_result.content or "").strip()
+                final_response = _stream_delta_text(getattr(_retry_result, "content", None)).strip()
 
             if final_response:
                 if "<think>" in final_response:
@@ -4290,13 +4335,16 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 _fire_first_delta()
                 agent._fire_reasoning_delta(reasoning_text)
 
-            # Accumulate text content — fire callback only when no tool calls
-            delta_content = getattr(delta, "content", None)
+            # Accumulate text content — fire callback only when no tool calls.
+            # DEC15: normalize first — a list-valued content part would poison
+            # content_parts and blow up ""join(...) later (see
+            # _stream_delta_text).
+            delta_content = _stream_delta_text(getattr(delta, "content", None))
             if delta_content:
                 content_parts.append(delta_content)
                 if not tool_calls_acc:
-                    if pending_text_parts or _provider_stream_text_may_be_sse(delta.content):
-                        pending_text_parts.append(delta.content)
+                    if pending_text_parts or _provider_stream_text_may_be_sse(delta_content):
+                        pending_text_parts.append(delta_content)
                         pending_text = "".join(pending_text_parts)
                         if _provider_stream_text_may_be_sse(pending_text):
                             continue
