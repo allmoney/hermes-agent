@@ -370,8 +370,12 @@ def _stream_delta_text(delta_content: Any) -> str:
     accumulator — so one list-valued delta raised
     ``AttributeError: 'list' object has no attribute 'lstrip'``, which the
     conversation loop retried five times and then surfaced to the user as
-    "⚠️ Провайдер не отдал ответ" (live dec15: 316 occurrences across
-    errors.log + errors.log.1, latest 21:36).
+    "⚠️ Провайдер не отдал ответ". Counted strictly (dec16 re-count): 79
+    failed attempts and 10 final give-ups between 13 and 16 dec — the "316"
+    figure was log LINES (warning + 3-line traceback each), not events.
+    Source of the list: api.woino.app returns content as
+    ``[{"type":"text",...}]`` even for plain text, and the pool's passthrough
+    SSE forwards upstream bytes verbatim, so the shape reached us untouched.
 
     Delegates to the canonical ``flatten_message_text`` so the flattening rule
     lives in exactly one place; this wrapper only pins the "always a str"
