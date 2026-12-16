@@ -24,6 +24,7 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
@@ -361,44 +362,32 @@ def _stream_delta_text(delta_content: Any) -> str:
     """Flatten a streamed ``delta.content`` value to plain text.
 
     HANDOFF_PATCH_DEC15_STREAM_DELTA_LIST_TEXT. OpenAI-compatible relays are
-    not uniform here: most send ``content`` as a string, but several emit the
-    multimodal block form ``[{"type": "text", "text": ...}, ...]`` (Anthropic
-    via OpenRouter, some local relays) and a few send a dict. The streaming
-    loop assumed ``str`` at three sites — ``"".join(content_parts)``,
+    not uniform: most send ``content`` as a string, but several emit the
+    multimodal block form ``[{"type": "text", "text": ...}, ...]``
+    (Anthropic via OpenRouter, some local relays) and a few send a dict. The
+    streaming loop assumed ``str`` at three sites — ``"".join(content_parts)``,
     ``_provider_stream_text_may_be_sse(delta.content)`` and the pending-text
     accumulator — so one list-valued delta raised
     ``AttributeError: 'list' object has no attribute 'lstrip'``, which the
     conversation loop retried five times and then surfaced to the user as
-    "⚠️ Провайдер не отдал ответ" (live dec15: 132 occurrences in
-    errors.log, latest 21:36).
+    "⚠️ Провайдер не отдал ответ" (live dec15: 316 occurrences across
+    errors.log + errors.log.1, latest 21:36).
 
-    Non-text blocks are dropped rather than stringified: reasoning lives in
-    its own delta field, and rendering ``{'type': 'thinking', ...}`` into the
-    transcript would corrupt the reply.
+    Delegates to the canonical ``flatten_message_text`` so the flattening rule
+    lives in exactly one place; this wrapper only pins the "always a str"
+    contract for streaming callers.
     """
+    if delta_content is None:
+        return ""
     if isinstance(delta_content, str):
         return delta_content
-    if isinstance(delta_content, dict):
-        delta_content = [delta_content]
-    if isinstance(delta_content, (list, tuple)):
-        parts: list[str] = []
-        for block in delta_content:
-            if isinstance(block, str):
-                parts.append(block)
-                continue
-            if isinstance(block, dict):
-                block_type = str(block.get("type") or "").strip().lower()
-                if block_type in {"thinking", "reasoning", "redacted_thinking"}:
-                    continue
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-                continue
-            # Provider SDK objects (e.g. pydantic content parts) expose .text.
-            text = getattr(block, "text", None)
-            if isinstance(text, str):
-                parts.append(text)
-        return "".join(parts)
+    # Only container/part shapes carry text. Scalars (int/bool/float) fall
+    # through to "" — flatten_message_text() would str() them, and rendering
+    # "42" into the transcript is corruption, not content.
+    if isinstance(delta_content, tuple):
+        delta_content = list(delta_content)
+    if isinstance(delta_content, (list, Mapping)) or hasattr(delta_content, "text"):
+        return flatten_message_text(delta_content, sep="")
     return ""
 
 

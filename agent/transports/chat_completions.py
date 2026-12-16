@@ -17,6 +17,7 @@ from agent.moonshot_schema import is_moonshot_model, sanitize_moonshot_tools
 from agent.prompt_builder import DEVELOPER_ROLE_MODELS
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall, Usage
+from agent.message_content import flatten_message_text
 
 
 def _static_prompt_instructions(messages: list[dict[str, Any]]) -> str:
@@ -944,7 +945,17 @@ class ChatCompletionsTransport(ProviderTransport):
         # Promote it to content + a ``content_filter`` finish reason so the
         # loop's refusal handler surfaces it clearly and stops. ``refusal`` is
         # ``None`` for normal responses, so this is a no-op in the common case.
-        content = getattr(msg, "content", None)
+        # DEC15_CONTENT_BLOCKS_BOUNDARY: relays may return a list of content
+        # blocks here while the dataclass contract is `str | None` — flatten at
+        # the boundary so every downstream consumer (`.strip()`, `"".join`)
+        # stays safe. Fixing it here closes the whole class: the agent loop,
+        # title generator, moa loop and auxiliary client all read this field.
+        _raw_content = getattr(msg, "content", None)
+        content = (
+            _raw_content
+            if isinstance(_raw_content, str) or _raw_content is None
+            else (flatten_message_text(_raw_content, sep="") or None)
+        )
         refusal = getattr(msg, "refusal", None)
         if refusal is None and hasattr(msg, "model_extra"):
             _msg_extra = getattr(msg, "model_extra", None) or {}
