@@ -17856,12 +17856,50 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         if canonical == "queue":
             queue_payload = event.get_command_args().strip()
-            if not queue_payload:
+            _q_has_media = bool(getattr(event, "media_urls", None))
+            if not queue_payload and not _q_has_media:
                 return "Usage: /queue <prompt>"
-            try:
-                event.text = queue_payload
-            except Exception:
-                pass
+            # DEC19_IDLE_QUEUE_DURABLE_ACK: раньше /q в idle-сессии просто
+            # переписывал текст в обычное сообщение — без записи в спул и без
+            # ack. Если ход потом умирал (502/429 провайдера, idle-timeout
+            # 900 с), задача исчезала молча: ни в очереди, ни в ответе.
+            # Теперь idle и busy идут одним путём: durable-запись -> ack ->
+            # дренаж. Ack означает «записано», а не «принято».
+            _q_adapter = self._adapter_for_source(event.source)
+            _q_event = MessageEvent(
+                text=queue_payload,
+                message_type=event.message_type if _q_has_media else MessageType.TEXT,
+                source=event.source,
+                raw_message=event.raw_message,
+                message_id=event.message_id,
+                media_urls=list(getattr(event, "media_urls", []) or []),
+                media_types=list(getattr(event, "media_types", []) or []),
+                reply_to_message_id=event.reply_to_message_id,
+                reply_to_text=event.reply_to_text,
+                reply_to_author_id=event.reply_to_author_id,
+                reply_to_author_name=event.reply_to_author_name,
+                reply_to_is_own_message=event.reply_to_is_own_message,
+                auto_skill=event.auto_skill,
+                channel_prompt=event.channel_prompt,
+                channel_context=event.channel_context,
+                internal=event.internal,
+                timestamp=event.timestamp,
+            )
+            self._enqueue_fifo(_quick_key, _q_event, _q_adapter)
+            _q_id = (getattr(_q_event, "metadata", None) or {}).get("queue_id")
+            if not _q_id:
+                logger.error(
+                    "DEC19_IDLE_QUEUE_DURABLE_ACK: /queue for %s was NOT persisted "
+                    "(adapter_present=%s) — answering with a failure, not an ack.",
+                    _quick_key,
+                    bool(_q_adapter),
+                )
+                return (
+                    "⚠️ Задача НЕ встала в очередь — запись не сохранилась. "
+                    "Пришли её ещё раз."
+                )
+            _q_depth = self._durable_queue_depth(_quick_key, adapter=_q_adapter)
+            return f"Queued for the next turn. ({_q_depth} still to answer)"
 
         if canonical == "steer":
             # No active agent — /steer has no tool call to inject into.

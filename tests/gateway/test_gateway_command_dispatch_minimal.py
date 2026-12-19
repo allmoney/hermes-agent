@@ -104,7 +104,13 @@ def _make_runner():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command_text", ["/queue do this next", "/q do this next"])
-async def test_idle_queue_sends_payload_as_next_turn(command_text):
+async def test_idle_queue_persists_and_acks(command_text):
+    """DEC19_IDLE_QUEUE_DURABLE_ACK: idle /q must persist + ack.
+
+    Before: idle /q rewrote the text and ran it as a plain turn — no spool
+    write, no ack. A turn that died (provider 502/429, idle-timeout) vanished
+    silently: nothing in the queue, nothing in the chat.
+    """
     runner, _adapter = _make_runner()
     captured = {}
 
@@ -120,12 +126,17 @@ async def test_idle_queue_sends_payload_as_next_turn(command_text):
 
     result = await runner._handle_message(_make_event(command_text))
 
-    assert result == {"final_response": "", "messages": []}
-    assert captured["text"] == "do this next"
-    assert captured["command"] is None
-    assert captured["source"] == _make_source()
-    assert captured["key"] == build_session_key(_make_source())
-    assert captured["generation"] == 1
+    assert isinstance(result, str)
+    assert result.startswith("Queued for the next turn.")
+    assert "still to answer" in result
+    # not run as a plain turn any more
+    assert captured == {}
     assert runner._running_agents == {}
+    # durable write with the payload text
+    from gateway import queued_prompt_spool
+
+    key = build_session_key(_make_source())
+    mine = [i for i in queued_prompt_spool.pending() if i.get("session_key") == key]
+    assert [i.get("text") for i in mine] == ["do this next"]
 
 
