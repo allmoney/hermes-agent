@@ -78,6 +78,7 @@ def test_reconcile_skips_item_in_flight(spool):
         snapped["written"] = [dict(x) for x in new]
 
     old_started = set(spool._started)
+    old_read, old_write = spool._read, spool._write
     spool._started.clear()
     spool._started.add("inflight")
     spool._read = fake_read
@@ -89,7 +90,7 @@ def test_reconcile_skips_item_in_flight(spool):
     finally:
         spool._started.clear()
         spool._started.update(old_started)
-        spool._read = spool._read  # noqa: PLW0127
+        spool._read, spool._write = old_read, old_write
     # Без БД reconcile вернёт 0; главное — inflight не попадает в сверку.
     assert out == 0
     assert all(x["id"] != "inflight" for x in snapped.get("written", []))
