@@ -588,6 +588,29 @@ def _is_stub_answer(text: str) -> bool:
     return any(marker in head for marker in _STUB_ANSWER_MARKERS)
 
 
+# DEC24_PROGRESSIVE_REPLY: «ответ есть» ≠ «задача закрыта».
+# Живой случай 24.12: элемент 327ec2e25781 («проверь, llm-pool-autoscale-ingest
+# корректно работает?») был закрыт по ответу «Смотрю, какие ещё свёрнутые блоки
+# в дашборде рендерят содержимое сразу.» — это промежуточная реплика хода,
+# который ушёл на другую тему. Гейт: реплика, начинающаяся с «смотрю/проверяю/
+# сейчас посмотрю», — НЕ финальный ответ, вне зависимости от overlap.
+_PROGRESSIVE_REPLY_MARKERS = (
+    "смотрю", "сейчас смотрю", "проверяю", "сейчас проверю", "изучаю",
+    "разбираюсь", "начинаю с", "продолжаю", "копаю", "запустил замер",
+    "гоняю", "секунду", "минуту", "принято", "понял вопрос",
+)
+
+
+def _is_progressive_reply(text: str) -> bool:
+    """Реплика-начало работы, а не финальный ответ.
+
+    Проверяем НАЧАЛО текста (первые 300 символов), поэтому маркеры без
+    хвостового пробела: живая реплика была «Смотрю, какие ещё…» — с запятой.
+    """
+    head = (text or "").lower().lstrip()[:300]
+    return any(head.startswith(m) for m in _PROGRESSIVE_REPLY_MARKERS)
+
+
 def _reconcile_tokens(text: str) -> set[str]:
     import re as _re
 
@@ -659,6 +682,21 @@ def reconcile_delivered(
         ]
     except Exception:
         return 0
+    # DEC24_RECONCILE_SKIP_INFLIGHT: элемент, который ПРЯМО СЕЙЧАС в работе,
+    # сверять нельзя. Живой случай 24.12 08:33: элемент 530982a746a3 (qtlib)
+    # шёл в ходе — после закрытия в его сессии ещё шли tool_calls по qtlib.py —
+    # а reconcile_delivered закрыл его как reconciled_after_retry_storm по
+    # «copies=4 continued»: ход, продолжающий работу, выглядит как
+    # retry-шторм, а следующий user-row появляется только после финала.
+    #
+    # Сигнал — процессный _started (id впрыснут в живой адаптер), НЕ
+    # metadata.queue_started_at: эта метка durable и переживает рестарты, живой
+    # замер 24.12 показал её у 136 из 138 pending (самая старая — 4.5 суток), то
+    # есть гейт по metadata выключил бы сверку целиком.
+    try:
+        items = [x for x in items if str(x.get("id")) not in _started]
+    except Exception:
+        pass
     if not items:
         return 0
     import sqlite3
@@ -769,6 +807,16 @@ def reconcile_delivered(
                         "reconcile_skipped",
                         str(item.get("id")),
                         reason="stub_answer",
+                        exit_reason=f"msg={_ans_id}",
+                        session_id=str(hit[1] or session_key),
+                    )
+                    continue
+                # DEC24_PROGRESSIVE_REPLY: промежуточная реплика — не ответ.
+                if _is_progressive_reply(_ans_text):
+                    _audit(
+                        "reconcile_skipped",
+                        str(item.get("id")),
+                        reason="progressive_reply",
                         exit_reason=f"msg={_ans_id}",
                         session_id=str(hit[1] or session_key),
                     )
