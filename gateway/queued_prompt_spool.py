@@ -31,6 +31,7 @@ from __future__ import annotations
 # HANDOFF_PATCH_SEP11_QUEUE_ACK_AUDIT
 # HANDOFF_PATCH_SEP11_QUEUE_REPLY_ANCHOR
 import json
+import inspect
 import logging
 import os
 import re
@@ -43,6 +44,41 @@ from typing import Any
 
 _LOCK = threading.RLock()
 _LOG = logging.getLogger(__name__)
+
+
+def _answer_probe(db, session_id, platform_message_id):
+    """DEC11_ASYNC_PROBE_UNWRAP: ответ есть только при реальном assistant-row.
+
+    ``runner._session_db`` — это ``AsyncSessionDB``: любой атрибут через
+    ``__getattr__`` превращается в ``async def _offloaded``. Синхронный вызов
+    такой обёртки возвращает КОРУТИНУ, а ``bool(coroutine)`` — всегда True,
+    поэтому settle помечал всю очередь как отвеченную (dec11 06:31: 13 из 13).
+    Разворачиваем прокси до синхронного SessionDB и никогда не считаем hit,
+    если вернулся awaitable.
+    """
+    if db is None or not session_id or not platform_message_id:
+        return False, None
+    owner = db
+    raw = getattr(db, "_db", None)
+    if raw is not None and callable(
+        getattr(raw, "has_answer_for_platform_message_id", None)
+    ):
+        owner = raw
+    fn = getattr(owner, "has_answer_for_platform_message_id", None)
+    if not callable(fn):
+        return False, None
+    name = getattr(fn, "__name__", None)
+    try:
+        value = fn(str(session_id), str(platform_message_id))
+    except Exception:
+        return False, name
+    if inspect.isawaitable(value):
+        try:
+            value.close()
+        except Exception:
+            pass
+        return False, name
+    return bool(value), name
 # Process-local: set of queue_ids that have already been injected into a live
 # adapter during THIS gateway process.  Cleared on restart, so a crashed run
 # is re-injected on the next startup (at-least-once delivery).  The set only
@@ -67,7 +103,20 @@ def _audit_path() -> Path:
 
 
 def _audit(event: str, item_id: str | None = None, **fields: Any) -> None:
-    """Append lifecycle evidence without copying queued message content."""
+    """Append lifecycle evidence without copying queued message content.
+
+    DEC22_AUDIT_APPEND: раньше каждое событие читало ВЕСЬ файл аудита
+    (21.12 — 5.3 МБ / 31 140 строк), дописывало строку и делало
+    mkstemp+write+fsync+os.replace. На carry-over это O(n^2) по объёму:
+    643 события подряд = гигабайты записи внутри event loop. 21.12 в
+    11:01:36 gateway.shutdown_watchdog зафиксировал «missed 3 consecutive
+    liveness probes» и вышел с кодом 75 ровно между take_session() и
+    requeue_items() — 64 задачи /q остались carried_over без carried_back.
+    Теперь O(1): O_WRONLY|O_CREAT|O_APPEND, одна строка JSON, fsync.
+    Частичная последняя строка после падения процесса — норма для jsonl
+    (читатели пропускают нераспарсенные строки), зато нет перезаписи
+    файла и нет чтения prior в память.
+    """
     record: dict[str, Any] = {
         "ts": time.time(),
         "event": event,
@@ -76,32 +125,19 @@ def _audit(event: str, item_id: str | None = None, **fields: Any) -> None:
         record["id"] = str(item_id)
     record.update(fields)
     path = _audit_path()
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
     try:
-        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+        with _LOCK:
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     except OSError as exc:
         # Audit evidence is best-effort: a disk problem must never break the
         # queue surface itself (enqueue/ack/clear), only its observability.
-        _LOG.warning("queue audit write unavailable (%s): %s", event, exc)
-        return
-    try:
-        # Rewrite-and-replace keeps the evidence file valid after a crash.
-        prior = path.read_text(encoding="utf-8") if path.exists() else ""
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(prior)
-            f.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except OSError as exc:
         _LOG.warning("queue audit write failed (%s): %s", event, exc)
-    finally:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
 
 
 def _read() -> list[dict[str, Any]]:
@@ -137,6 +173,84 @@ def _write(items: list[dict[str, Any]]) -> None:
             pass
 
 
+def mark_started(item_id: str | None) -> bool:
+    """DEC12_QUEUE_STARTED: durable-отметка «элемент взят в работу».
+    Панель /q рисует три состояния: ожидает → 🔒 начата → ✓ отдана, причём
+    «начата» берётся из ``metadata.queue_started_at``. После перехода на
+    process-local ``_started``-set (нужен для идемпотентного restore) это поле
+    перестало писаться, и среднее состояние умерло: у всех 425 записей в
+    metadata были только queue_reply_anchor / requeued_at / requeue_count.
+
+    Пишем отметку в тот же durable ledger, под тем же ``_LOCK``, что и
+    ``_started``: рестарт не теряет факт «в работе». Идемпотентно — повторный
+    вызов не двигает timestamp.
+    """
+    if not item_id:
+        return False
+    with _LOCK:
+        items = _read()
+        for item in items:
+            if str(item.get("id")) != str(item_id):
+                continue
+            metadata = item.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                item["metadata"] = metadata
+            if metadata.get("queue_started_at"):
+                return False
+            metadata["queue_started_at"] = time.time()
+            _write(items)
+            _audit("started", str(item_id))
+            return True
+    return False
+
+
+def clear_started(item_id: str | None, *, reason: str = "") -> bool:
+    """DEC13_QUEUE_RETRY_RESET: снять durable-метку «начата» после провала.
+
+    Живой дефект 13.12: ход, поднятый из /q, падал на 502 пула
+    («All keys exhausted»), результат приходил с failed=True, ack не ставился —
+    и ``metadata.queue_started_at`` оставался навсегда. Панель /q показывала
+    «🔒 начата» у десятков записей, хотя ни одна не выполнялась. Метка должна
+    означать «в работе СЕЙЧАС», а не «когда-то пытались»: при провале/аборте
+    снимаем её и фиксируем попытку, элемент возвращается в «ожидает» и будет
+    взят следующим проходом очереди.
+    """
+    if not item_id:
+        return False
+    changed = False
+    with _LOCK:
+        items = _read()
+        for item in items:
+            if not isinstance(item, dict) or str(item.get("id")) != str(item_id):
+                continue
+            metadata = item.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                item["metadata"] = metadata
+            if not metadata.get("queue_started_at"):
+                return False
+            metadata.pop("queue_started_at", None)
+            try:
+                metadata["requeue_count"] = int(metadata.get("requeue_count") or 0) + 1
+            except Exception:
+                metadata["requeue_count"] = 1
+            metadata["last_retry_at"] = time.time()
+            if reason:
+                metadata["last_retry_reason"] = str(reason)[:200]
+            changed = True
+            break
+        if changed:
+            _write(items)
+    if changed:
+        _audit(
+            "requeued_after_failure",
+            str(item_id),
+            reason=str(reason or "turn_failed")[:200],
+        )
+    return changed
+
+
 def enqueue(*, session_key: str, text: str, source: dict[str, Any],
             metadata: dict[str, Any] | None = None,
             platform_message_id: str | None = None) -> str:
@@ -163,14 +277,29 @@ def enqueue(*, session_key: str, text: str, source: dict[str, Any],
             # Bind every durable Telegram task to its own source message at
             # enqueue time.  Session-level delivery state is not an anchor and
             # may belong to a neighbouring FIFO item.
+            # DEC11_QUEUE_ANCHOR_PMID_PRIORITY: the per-task inbound id
+            # (platform_message_id) beats source.message_id. The latter is
+            # session-level delivery state and may already belong to a NEWER
+            # FIFO item — that shift made the answer quote a neighbouring
+            # task's message instead of the one being answered.
             if (
                 isinstance(safe_metadata, dict)
                 and isinstance(safe_source, dict)
                 and safe_metadata.get("queue_reply_anchor") is None
                 and str(safe_source.get("platform") or "").lower() == "telegram"
-                and safe_source.get("message_id") is not None
             ):
-                safe_metadata["queue_reply_anchor"] = str(safe_source["message_id"])
+                _anchor_pmid = platform_message_id or safe_source.get("message_id")
+                if _anchor_pmid is not None:
+                    safe_metadata["queue_reply_anchor"] = str(_anchor_pmid)
+            # DEC12_QUEUE_ID_AT_ENQUEUE: drain-side settle in run.py keys off
+            # ``event.metadata["queue_id"]``, but only restore_into_runner used to
+            # set it.  A LIVE item therefore never got acked after a successful
+            # turn and stayed unserved until someone asked for the queue depth —
+            # which re-delivered it on the next turn (the same answer went out 4×
+            # and each copy quoted a neighbouring task).  Stamp it here so the
+            # existing ack contract covers live items too.
+            if isinstance(safe_metadata, dict) and not safe_metadata.get("queue_id"):
+                safe_metadata["queue_id"] = item_id
             _pmid = platform_message_id
             if _pmid is None and isinstance(safe_metadata, dict):
                 _pmid = safe_metadata.get("queue_platform_message_id")
@@ -359,6 +488,41 @@ def mark_served(
     return changed
 
 
+def reopen(item_id: str | None, *, reason: str = "") -> bool:
+    """DEC13_REOPEN_FALSE_MARK: снять ошибочную отметку ``served_at``.
+
+    Нужен, когда ack/reconcile закрыл запись по off-topic или повторённому
+    ответу. Возвращает элемент в pending, сохраняя историю причин в metadata.
+    """
+    if not item_id:
+        return False
+    changed = False
+    with _LOCK:
+        items = _read()
+        for item in items:
+            if not isinstance(item, dict) or str(item.get("id")) != str(item_id):
+                continue
+            if not item.get("served_at"):
+                return False
+            metadata = item.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                item["metadata"] = metadata
+            metadata["reopened_at"] = time.time()
+            metadata["reopen_reason"] = str(reason or "false_mark")[:200]
+            metadata["previous_served_reason"] = str(item.get("served_reason") or "")
+            item.pop("served_at", None)
+            item.pop("served_reason", None)
+            item.pop("served_exit_reason", None)
+            changed = True
+            break
+        if changed:
+            _write(items)
+    if changed:
+        _audit("reopened", str(item_id), reason=str(reason or "false_mark")[:200])
+    return changed
+
+
 # HANDOFF_PATCH_NOV17_RECONCILE_DELIVERED
 # Счётчик «(N still to answer)» читается из durable spool и считает всё, у чего
 # нет served_at. Элемент, чей ответ уже ушёл в транскрипт, оставался там
@@ -379,6 +543,93 @@ RECONCILE_WINDOW_ROWS: int = 30000
 
 def _like_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+# HANDOFF_PATCH_NOV26_RECONCILE_GUARDS (helpers).
+# Заглушки хода имеют finish_reason='stop' и раньше считались ответом: 26.11 так
+# закрылись задачи, где модель просто не ответила («Operation interrupted…»).
+_STUB_ANSWER_MARKERS = (
+    "Operation interrupted",
+    "Agent inactive for",
+    "Agent idle for",
+    "API call failed",
+    "Streaming failed before delivery",
+    "no ackable result",
+    "Error code: 429",
+    "Error code: 502",
+    "Error code: 503",
+)
+
+_RECONCILE_STOPWORDS = frozenset({
+    "делай", "делать", "сделай", "сделано", "всё", "все", "если", "это", "чтобы",
+    "который", "почему", "разве", "задачу", "задача", "тебе", "меня", "мне", "надо",
+    "нужно", "проверь", "посмотри", "разберись", "починить", "почини", "переоткрой",
+    "закрыл", "аналогично", "или", "что", "как", "уже", "есть", "был", "была",
+    "было", "только", "ещё", "еще", "можешь", "можно", "про", "для", "без", "при",
+    "чем", "так", "него", "тоже", "этот", "эта", "эти", "пункт", "пункты",
+})
+
+# DEC13_TOPICAL_GENERIC: слова, которые есть почти в любом ответе про LLM-пул.
+# Из-за них один и тот же 4012-символьный блок «кто дал мусор» проходил
+# _topical_overlap для ПЯТИ разных задач (модель/ключ/пул/очередь/чат) и закрыл
+# их всех. Общий токен из этого набора не доказывает, что ответ про ЭТУ задачу.
+_RECONCILE_GENERIC_TOKENS = frozenset({
+    "модель", "модели", "моделью", "моделей", "ключ", "ключа", "ключей", "ключи",
+    "пул", "пула", "пуле", "пулом", "очередь", "очереди", "очередью", "задач",
+    "задачи", "задачу", "ответ", "ответа", "ответы", "ошибка", "ошибки", "ошибку",
+    "чат", "чата", "чате", "телегу", "телега", "телеге", "пропала", "пропал",
+    "проверь", "сделай", "почему", "который", "такое", "приходит", "пришло",
+})
+
+
+def _is_stub_answer(text: str) -> bool:
+    """True для служебных заглушек, которые нельзя считать ответом на задачу."""
+    head = (text or "")[:300]
+    return any(marker in head for marker in _STUB_ANSWER_MARKERS)
+
+
+def _reconcile_tokens(text: str) -> set[str]:
+    import re as _re
+
+    cleaned = _re.sub(r"\[Replying to:.*?\]", " ", text or "", flags=_re.S)
+    tokens: set[str] = set()
+    for url in _re.findall(r"https?://[^\s]+", cleaned):
+        host = _re.sub(r"^https?://", "", url).split("/")[0].lower()
+        if host:
+            tokens.add(host)
+        path = _re.sub(r"^https?://[^/]+/?", "", url)
+        for seg in path.split("/"):
+            seg = seg.strip().lower()
+            if len(seg) >= 4:
+                tokens.add(seg)
+    for word in _re.findall(r"[A-Za-zА-Яа-яЁё0-9_-]{4,}", cleaned):
+        low = word.lower()
+        if low not in _RECONCILE_STOPWORDS:
+            tokens.add(low)
+    return {t for t in tokens if len(t) >= 4}
+
+
+def _topical_overlap(prompt: str, answer: str) -> bool:
+    """Есть ли у ответа общий ОТЛИЧИТЕЛЬНЫЙ токен с задачей.
+
+    DEC13_TOPICAL_GENERIC: generic-токены (модель/ключ/пул/очередь/чат) не
+    считаются доказательством. Один и тот же ответ про «кто дал мусор»
+    содержал их все и ошибочно закрывал пять разных задач.
+    """
+    want = _reconcile_tokens(prompt)
+    if not want:
+        return True
+    got = (answer or "").lower()
+    hits = [t for t in want if t in got]
+    if not hits:
+        return False
+    specific = [t for t in hits if t not in _RECONCILE_GENERIC_TOKENS]
+    if not specific:
+        return False
+    if len(want) <= 3:
+        return True
+    return len(hits) >= 2
+
 
 
 def reconcile_delivered(
@@ -429,6 +680,10 @@ def reconcile_delivered(
         # Два одинаковых текста в очереди ("доделай всё" дважды) — два разных
         # ответа: раздаём совпадения по одному, от раннего к позднему.
         used: dict[str, set[int]] = {}
+        # DEC13_ONE_ANSWER_ONE_TASK: один assistant-ответ может закрыть только
+        # одну запись. Раньше повторённый блок «кто дал мусор» (4012 символов)
+        # удовлетворял _topical_overlap у пяти разных задач и закрывал все.
+        used_answers: set[int] = set()
         for item in items:
             text = str(item.get("text") or "").strip()
             # Транскрипт хранит текст в КОНЦЕ строки (перед ним может стоять
@@ -445,48 +700,145 @@ def reconcile_delivered(
                 ).fetchall()
             except Exception:
                 continue
+            # HANDOFF_PATCH_NOV27_RECONCILE_SCAN_HITS
+            # Было: брался ТОЛЬКО первый неиспользованный hit. Если его ответ
+            # не проходил гварды (stub/off-topic/dup), элемент молча оставался
+            # pending, хотя ниже в окне были другие совпадения с валидным
+            # ответом. Теперь перебираем все hits подряд до первого успеха.
             seen = used.setdefault(text, set())
-            hit = next((h for h in hits if int(h[0]) not in seen), None)
-            if not hit:
-                continue
-            seen.add(int(hit[0]))
-            # HANDOFF_PATCH_NOV20_RECONCILE_BOUNDARY: the answer must arrive
-            # BEFORE the user's NEXT message.  Without an upper bound any later
-            # answer in the same session satisfied `id > uid`, so a batch of
-            # prompts got closed by an answer that belonged to the LAST one:
-            # 2026-11-20 10:14:27, 21 items closed in one tick, 14 of them by an
-            # answer to a different prompt (e.g. "посмотри апстрим моста" sat
-            # unanswered while the reply discussed agent.mukhach.com).  A prompt
-            # whose next user message precedes any answer was interrupted, not
-            # answered: fail closed and leave it for an explicit ack.
-            try:
-                nxt = con.execute(
-                    "SELECT MIN(id) FROM messages "
-                    "WHERE session_id = ? AND role = 'user' AND id > ?",
-                    (hit[1], hit[0]),
-                ).fetchone()
-            except Exception:
-                continue
-            upper = int(nxt[0]) if nxt and nxt[0] is not None else None
-            try:
-                answered = con.execute(
-                    "SELECT 1 FROM messages WHERE session_id = ? AND role = 'assistant' "
-                    "AND id > ? AND (? IS NULL OR id < ?) "
-                    "AND content IS NOT NULL AND length(content) > 0 "
-                    "AND coalesce(finish_reason, '') IN ('stop', 'length', 'end_turn') LIMIT 1",
-                    (hit[1], hit[0], upper, upper),
-                ).fetchone()
-            except Exception:
-                answered = None
-            if not answered:
-                continue
-            if mark_served(
-                str(item.get("id")),
-                reason="reconciled_delivered_transcript",
-                exit_reason="transcript_has_answer",
-                session_id=str(hit[1] or session_key),
-            ):
-                done += 1
+            for hit in [h for h in hits if int(h[0]) not in seen]:
+                seen.add(int(hit[0]))
+                # HANDOFF_PATCH_NOV20_RECONCILE_BOUNDARY: the answer must arrive
+                # BEFORE the user's NEXT message.  Without an upper bound any later
+                # answer in the same session satisfied `id > uid`, so a batch of
+                # prompts got closed by an answer that belonged to the LAST one:
+                # 2026-11-20 10:14:27, 21 items closed in one tick, 14 of them by an
+                # answer to a different prompt (e.g. "посмотри апстрим моста" sat
+                # unanswered while the reply discussed agent.mukhach.com).  A prompt
+                # whose next user message precedes any answer was interrupted, not
+                # answered: fail closed and leave it for an explicit ack.
+                try:
+                    nxt = con.execute(
+                        "SELECT MIN(id) FROM messages "
+                        "WHERE session_id = ? AND role = 'user' AND id > ?",
+                        (hit[1], hit[0]),
+                    ).fetchone()
+                except Exception:
+                    continue
+                upper = int(nxt[0]) if nxt and nxt[0] is not None else None
+                try:
+                    answered = con.execute(
+                        "SELECT id, content FROM messages WHERE session_id = ? AND role = 'assistant' "
+                        "AND id > ? AND (? IS NULL OR id < ?) "
+                        "AND content IS NOT NULL AND length(content) > 0 "
+                        "AND coalesce(finish_reason, '') IN ('stop', 'length', 'end_turn') "
+                        "ORDER BY id ASC LIMIT 1",
+                        (hit[1], hit[0], upper, upper),
+                    ).fetchone()
+                except Exception:
+                    answered = None
+                if not answered:
+                    continue
+                # HANDOFF_PATCH_NOV26_RECONCILE_GUARDS: транскрипт — не доказательство
+                # доставки.  До этой правки item закрывался по ЛЮБОМУ assistant-ответу
+                # между вставкой промпта и следующим сообщением пользователя:
+                #   * «Operation interrupted: waiting for model response» (finish_reason
+                #     =stop) считался ответом — так закрылись 9 задач без разбора;
+                #   * ответ на ДРУГУЮ задачу закрывал эту (очередь дренится цепочкой,
+                #     ответы идут подряд);
+                #   * при неподтверждённой доставке промпт вставлялся повторно (до 50
+                #     раз), каждый раз рождая ещё один ответ, — совпадение находилось
+                #     всегда, хотя пользователь не получил ничего (живой случай 26.11:
+                #     oxylabs/web-api-mcp, 6 одинаковых ответов, served без доставки).
+                # Три гейта ниже: заглушка не ответ, ответ должен быть про эту задачу,
+                # а повторённый дословно ответ означает retry-шторм (доставка не
+                # подтверждена) — такой item остаётся живым до явного ack.
+                _ans_id = int(answered[0])
+                _ans_text = str(answered[1] or "")
+                if _ans_id in used_answers:
+                    _audit(
+                        "reconcile_skipped",
+                        str(item.get("id")),
+                        reason="answer_already_used",
+                        exit_reason=f"msg={_ans_id}",
+                        session_id=str(hit[1] or session_key),
+                    )
+                    continue
+                if _is_stub_answer(_ans_text):
+                    _audit(
+                        "reconcile_skipped",
+                        str(item.get("id")),
+                        reason="stub_answer",
+                        exit_reason=f"msg={_ans_id}",
+                        session_id=str(hit[1] or session_key),
+                    )
+                    continue
+                if not _topical_overlap(text, _ans_text):
+                    _audit(
+                        "reconcile_skipped",
+                        str(item.get("id")),
+                        reason="off_topic_answer",
+                        exit_reason=f"msg={_ans_id}",
+                        session_id=str(hit[1] or session_key),
+                    )
+                    continue
+                try:
+                    _dup_row = con.execute(
+                        "SELECT COUNT(*), MAX(id) FROM messages WHERE role = 'assistant' "
+                        "AND content = ? AND id >= ?",
+                        (_ans_text, low),
+                    ).fetchone()
+                    _dup = int((_dup_row[0] if _dup_row else 1) or 1)
+                    _dup_last_id = int((_dup_row[1] if _dup_row else _ans_id) or _ans_id)
+                except Exception:
+                    _dup = 1
+                    _dup_last_id = _ans_id
+                if _dup > 1:
+                    # DEC13_RECONCILE_DUP_STORM_CONTINUATION
+                    # Было: любой повтор ответа навсегда блокировал ack, и
+                    # элемент висел «начат, но не завершён» даже когда ответ
+                    # давно доставлен. Дубли — СИМПТОМ retry-шторма (промпт
+                    # вставлялся повторно, каждый раз рождая копию ответа), а не
+                    # доказательство недоставки. Если ПОСЛЕ последней копии
+                    # пользователь написал ещё раз — диалог продолжился, значит
+                    # ответ дошёл; закрываем с отдельной причиной. Если тишина —
+                    # по-прежнему fail closed и ждём явного ack.
+                    try:
+                        _cont = con.execute(
+                            "SELECT 1 FROM messages WHERE role = 'user' AND id > ? "
+                            "AND session_id = ? LIMIT 1",
+                            (_dup_last_id, hit[1]),
+                        ).fetchone()
+                    except Exception:
+                        _cont = None
+                    if not _cont:
+                        _audit(
+                            "reconcile_skipped",
+                            str(item.get("id")),
+                            reason="duplicate_answers_retry_storm",
+                            exit_reason=f"msg={_ans_id} copies={_dup}",
+                            session_id=str(hit[1] or session_key),
+                        )
+                        continue
+                    if mark_served(
+                        str(item.get("id")),
+                        reason="reconciled_after_retry_storm",
+                        exit_reason=f"transcript_has_answer copies={_dup} continued",
+                        session_id=str(hit[1] or session_key),
+                    ):
+                        used_answers.add(_ans_id)
+                        done += 1
+                        break
+                    continue
+                if mark_served(
+                    str(item.get("id")),
+                    reason="reconciled_delivered_transcript",
+                    exit_reason="transcript_has_answer",
+                    session_id=str(hit[1] or session_key),
+                ):
+                    used_answers.add(_ans_id)
+                    done += 1
+                    break
     finally:
         con.close()
     return done
@@ -508,11 +860,19 @@ def pending_unserved() -> list[dict[str, Any]]:
 
 
 # Exit reasons that still deliver a real answer to the user.  ``text_response``
-# is acked outright; the other two end the turn abnormally but the model's
-# final message (or the recovered partial stream) did reach the user.
+# is acked outright; ``partial_stream_recovery`` ends the turn abnormally but
+# the recovered partial stream did reach the user.
+#
+# DEC23_CAP_CONTINUATION: ``max_iterations_reached(`` is deliberately NOT here.
+# A capped turn is a PAUSE, not a delivery: the user got "не закончил, лимит
+# вызовов" (measured 2026-12-23/24: 29 items closed as
+# ``delivered_anomalous_exit`` in 0.24s with the same tick-reply text, three
+# different tasks closed by ONE assistant row id).  Those items are unfinished
+# work, so they stay pending and the gateway re-wakes them at FIFO head.
+_CAP_EXIT_PREFIX = "max_iterations_reached("
+
 _SERVED_EXIT_PREFIXES = (
     "text_response(",
-    "max_iterations_reached(",
     "partial_stream_recovery",
 )
 
@@ -541,6 +901,19 @@ _UNCLASSIFIED_EXIT_REASONS = frozenset({"", "unknown", "none", "null"})
 _UNDECLARED_DELIVERY_REASON = "delivered_unclassified_exit"
 
 
+def queued_turn_capped(result: Any) -> bool:
+    """DEC23_CAP_CONTINUATION: True when the turn stopped because it ran out.
+
+    ``max_iterations_reached(`` is the iteration cap, and the DEC23 wall-clock
+    deadline reports through the same reason.  Either way the task was cut off
+    mid-work: the user saw a limit notice, not the answer.  Such an item must
+    stay pending and be re-woken at FIFO head, never marked served.
+    """
+    if not isinstance(result, dict):
+        return False
+    return str(result.get("turn_exit_reason") or "").startswith(_CAP_EXIT_PREFIX)
+
+
 def queued_turn_served(result: Any) -> bool:
     """True when a queued turn delivered a real answer under an anomalous exit.
 
@@ -551,6 +924,11 @@ def queued_turn_served(result: Any) -> bool:
     if not isinstance(result, dict):
         return False
     if queued_turn_should_retry(result):
+        return False
+    if queued_turn_capped(result):
+        # DEC23_CAP_CONTINUATION: a capped turn is unfinished work, whatever
+        # text it produced ("Не закончил: ход прерван лимитом вызовов" is a
+        # limit notice).  Never counts as delivery.
         return False
     if result.get("failed") or result.get("interrupted") is True:
         return False
@@ -621,6 +999,81 @@ def pending() -> list[dict[str, Any]]:
 # Durable /queue items are chat-scoped user work, so the gateway takes them out
 # of the ledger (archiving a snapshot first) and re-attaches them to the fresh
 # conversation instead of destroying them the moment the user starts over.
+# --- HANDOFF_PATCH_DEC22_CARRYOVER_JOURNAL ---------------------------------
+# 21.12 11:01:36 UTC: gateway.shutdown_watchdog killed the process with exit 75
+# between take_session() and requeue_items(), so 64 durable /queue items left
+# the ledger with nothing putting them back (audit: 64 carried_over, 0
+# carried_back).  take_session() now leaves a small journal next to the ledger:
+# the session_key + snapshot path.  If the process dies before the items are
+# returned, the next gateway start (restore_into_runner) replays the journal and
+# puts them back; a clean carry-over clears it.  The journal is written BEFORE
+# the items leave the ledger (after the snapshot exists), so it can never point
+# at work that was not persisted.
+def _carry_journal_path() -> Path:
+    p = _path()
+    return p.with_name(p.name + ".carryover_pending.json")
+
+
+def _write_carry_journal(session_key: str, snapshot: str | None, ids: list[str]) -> None:
+    payload = {
+        "ts": time.time(),
+        "session_key": session_key,
+        "snapshot": snapshot,
+        "ids": ids,
+    }
+    path = _carry_journal_path()
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as exc:
+        _LOG.warning("carry-over journal write failed (%s): %s", session_key, exc)
+
+
+def _clear_carry_journal() -> None:
+    try:
+        _carry_journal_path().unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def recover_pending_carryover() -> int:
+    """Replay an interrupted carry-over (gateway died between take and requeue)."""
+    path = _carry_journal_path()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return 0
+    snapshot = payload.get("snapshot")
+    ids = [str(x) for x in (payload.get("ids") or [])]
+    items: list[dict[str, Any]] = []
+    if snapshot:
+        try:
+            data = json.loads(Path(snapshot).read_text(encoding="utf-8"))
+            items = data.get("items") if isinstance(data, dict) else data
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            items = []
+    items = [it for it in (items or []) if isinstance(it, dict)]
+    if ids:
+        wanted = set(ids)
+        items = [it for it in items if str(it.get("id")) in wanted]
+    added = requeue_items(items) if items else 0
+    _clear_carry_journal()
+    _audit("carryover_recovered", None, session_key=payload.get("session_key"),
+           count=added, journal_ids=len(ids))
+    _LOG.warning(
+        "carry-over journal replayed: %d item(s) returned to the durable queue "
+        "(interrupted carry-over for %s)", added, payload.get("session_key"),
+    )
+    return added
+
+
 def take_session(session_key: str, *, reason: str = "carryover") -> list[dict[str, Any]]:
     """Atomically remove and return all durable items for ``session_key``.
 
@@ -634,7 +1087,10 @@ def take_session(session_key: str, *, reason: str = "carryover") -> list[dict[st
         moved = [x for x in current if x.get("session_key") == session_key]
         if not moved:
             return []
-        _archive_items(session_key, moved, reason=f"carryover:{reason}")
+        _snap = _archive_items(session_key, moved, reason=f"carryover:{reason}")
+        # DEC22: journal written while the items are still in the ledger state
+        # we return below — if we die after this line, startup replays it.
+        _write_carry_journal(session_key, _snap, [str(i.get("id")) for i in moved])
         rest = [x for x in current if x.get("session_key") != session_key]
         _write(rest)
         for item in moved:
@@ -711,6 +1167,9 @@ def carry_over_requeue(runner: Any, items: list[dict[str, Any]]) -> int:
     # ``served_at`` (see ``pending_unserved`` + HANDOFF_PATCH_OCT14_QUEUE_BANNER_COUNT),
     # not because the ledger drops them.
     requeue_items(all_items)
+    # DEC22: the slice is back in the ledger — a crash from here on no longer
+    # loses work, so the journal can be dropped.
+    _clear_carry_journal()
     items = live_items
     if not items:
         return 0
@@ -764,6 +1223,7 @@ def carry_over_requeue(runner: Any, items: list[dict[str, Any]]) -> int:
             runner._enqueue_fifo(session_key, event, adapter)
             with _LOCK:
                 _started.add(str(item.get("id")))
+            mark_started(str(item.get("id")))
             injected += 1
         except Exception:
             _LOG.warning("Failed to re-attach carried-over queue item", exc_info=True)
@@ -785,22 +1245,43 @@ def backfill_reply_anchors() -> int:
                 and isinstance(metadata, dict)
                 and metadata.get("queue_reply_anchor") is None
                 and str(source.get("platform") or "").lower() == "telegram"
-                and source.get("message_id") is not None
             ):
-                metadata["queue_reply_anchor"] = str(source["message_id"])
-                changed += 1
+                # DEC11_QUEUE_ANCHOR_PMID_PRIORITY: prefer the item's own
+                # platform message id over session-level source.message_id,
+                # which may already point at a newer FIFO item.
+                _anchor_pmid = item.get("platform_message_id") or source.get("message_id")
+                if _anchor_pmid is not None:
+                    metadata["queue_reply_anchor"] = str(_anchor_pmid)
+                    changed += 1
         if changed:
             _write(items)
             _audit("reply_anchors_backfilled", count=changed)
     return changed
 
 
-def restore_into_runner(runner: Any) -> int:
-    """Rebuild live FIFO events after adapters have connected."""
+def restore_into_runner(runner: Any, session_key: str | None = None) -> int:
+    """Rebuild live FIFO events after adapters have connected.
+
+    DEC11_QUEUE_SPOOL_AFTER_TURN: ``session_key`` narrows the rebuild to one
+    session. A post-turn drain uses it to recover items whose in-memory
+    projection was dropped (stale-holder lease break / invalidated run
+    generation) without walking every pending item in the spool.
+    """
     restored = 0
+    # DEC22_CARRYOVER_JOURNAL: if the previous process died between
+    # take_session() and requeue_items(), return those items before rebuilding
+    # the live FIFO.  Cheap no-op (one stat) when no journal is pending.
+    try:
+        recovered = recover_pending_carryover()
+        if recovered:
+            _LOG.info("Recovered %d item(s) from an interrupted carry-over", recovered)
+    except Exception:
+        _LOG.warning("carry-over journal replay failed", exc_info=True)
     from gateway.platforms.base import MessageEvent
     from gateway.session import SessionSource
     for item in pending():
+        if session_key is not None and str(item.get("session_key") or "") != str(session_key):
+            continue
         try:
             item_id = str(item["id"])
             # ``restore_into_runner`` can be called more than once during
@@ -820,6 +1301,139 @@ def restore_into_runner(runner: Any) -> int:
             adapter = runner._adapter_for_source(source)
             if adapter is None:
                 continue
+            # DEC10_SPOOL_PMID_SETTLE: a durable item whose inbound message
+            # already produced an answer in the transcript is settled — never
+            # restore it again. dec10 replay loop: row mid=199879 was restored
+            # after every restart, and each restore quoted the stale complaint
+            # instead of the task. Only old rows are eligible (fresh rows may
+            # still be waiting for their turn).
+            # DEC11_ANSWER_PROOF_SETTLE: the probe used has_platform_message_id(),
+            # which matches the *user* row the gateway writes on accept — so on
+            # every restart the whole pending FIFO was settled as answered
+            # (dec11 04:57: 8 tasks -> 0). Require an assistant row AFTER the
+            # user row; when the stronger probe is unavailable, do not settle.
+            _probe_pmid = item.get("platform_message_id")
+            _probe_age = time.time() - float(item.get("created_at") or 0)
+            if _probe_pmid and _probe_age > 600:
+                try:
+                    _store = getattr(runner, "session_store", None)
+                    _entry = (
+                        _store.lookup_by_session_key(item["session_key"])
+                        if _store is not None else None
+                    )
+                    _sid = getattr(_entry, "session_id", None)
+                    _db = getattr(runner, "_session_db", None)
+                    _probe_hit, _probe_name = _answer_probe(
+                        _db, _sid, _probe_pmid
+                    )
+                    # DEC11_SETTLE_PROBE_LOG: после dec11 очередь дважды
+                    # оседала, поэтому решение по каждому элементу обязано
+                    # быть видно в логе: какой пробой, каким sid, какой pmid.
+                    _LOG.info(
+                        "DEC11_SETTLE_PROBE id=%s pmid=%s sid=%s probe=%s hit=%s",
+                        item_id, _probe_pmid, _sid,
+                        _probe_name, _probe_hit,
+                    )
+                    if _probe_hit:
+                        mark_served(
+                            item_id, reason="pmid_in_transcript", session_id=_sid,
+                        )
+                        with _LOCK:
+                            _started.add(item_id)
+                        continue
+                except Exception:
+                    _LOG.debug(
+                        "DEC10_SPOOL_PMID_SETTLE probe failed", exc_info=True,
+                    )
+            # DEC12_ANSWERED_TEXT_SETTLE: платформенный pmid не доезжает до
+            # assistant-row (0 из 6177 на dec12), поэтому pmid-проба выше слепа
+            # и уже отвеченный элемент восстанавливался после каждого рестарта
+            # (dec11-12: один и тот же ответ уходил 4 раза — 07:36, 12:35,
+            # 17:31, 04:44; в спуле висело 8 отвеченных unserved).
+            # Текст вопроса — стабильный ключ: элемент хранит ровно тот текст,
+            # что лёг user-строкой. Ответ = assistant после этой строки.
+            if _probe_age > 600:
+                try:
+                    _store_t = getattr(runner, "session_store", None)
+                    _entry_t = (
+                        _store_t.lookup_by_session_key(item["session_key"])
+                        if _store_t is not None else None
+                    )
+                    _sid_t = getattr(_entry_t, "session_id", None)
+                    _db_t = getattr(runner, "_session_db", None)
+                    _raw_t = getattr(_db_t, "_db", None) or _db_t
+                    _text_probe = getattr(_raw_t, "has_answer_for_user_text", None)
+                    _text_body = getattr(_raw_t, "answer_for_user_text", None)
+                    _answered = False
+                    if _sid_t and callable(_text_body):
+                        # HANDOFF_PATCH_DEC13_GARBAGE_SETTLE: близнец
+                        # has_answer_for_user_text, но отдаёт тело ответа.
+                        # Задача не считается сделанной, если ответ — мусор
+                        # (китайско-русская каша с HTTP 200, dec13 07:33).
+                        _ans_body = _text_body(
+                            str(_sid_t),
+                            str(item.get("text") or ""),
+                            float(item.get("created_at") or 0.0) - 60.0,
+                        )
+                        if _ans_body:
+                            try:
+                                from gateway.response_filters import (
+                                    is_degenerate_model_output,
+                                    is_degenerate_reply_notice,
+                                )
+
+                                _degenerate = is_degenerate_model_output(
+                                    _ans_body,
+                                    user_text=str(item.get("text") or ""),
+                                ) or is_degenerate_reply_notice(_ans_body)
+                            except Exception:
+                                _degenerate = False
+                            if _degenerate:
+                                logger.warning(
+                                    "Queue item %s NOT settled: reply is degenerate "
+                                    "model output (%d chars) — re-queued",
+                                    item_id,
+                                    len(str(_ans_body)),
+                                )
+                            else:
+                                _answered = True
+                    elif _sid_t and callable(_text_probe):
+                        # created_at — момент enqueue, user-строка может лечь на
+                        # доли секунды раньше (приём/запись идут разными путями).
+                        # Допуск 60с покрывает этот рассинхрон; точное совпадение
+                        # текста по-прежнему обязательно.
+                        _answered = bool(
+                            _text_probe(
+                                str(_sid_t),
+                                str(item.get("text") or ""),
+                                float(item.get("created_at") or 0.0) - 60.0,
+                            )
+                        )
+                    if not _answered:
+                        # DEC12_NO_TAIL_FALLBACK: fallback «последняя строка
+                        # сессии — assistant» закрыл все 8 накопленных элементов
+                        # скопом (05:23), включая НЕотвеченные: «последний ход
+                        # assistant» ничего не говорит о конкретном вопросе.
+                        # Единственный критерий — точный текст + реальный
+                        # финальный ответ (finish_reason='stop', непустой).
+                        _answered = False
+                    if _answered:
+                        mark_served(
+                            item_id,
+                            reason="answered_text",
+                            exit_reason="transcript_has_answer_for_text",
+                            session_id=str(_sid_t or ""),
+                        )
+                        with _LOCK:
+                            _started.add(item_id)
+                        _LOG.info(
+                            "DEC12_ANSWERED_TEXT_SETTLE id=%s sid=%s", item_id, _sid_t,
+                        )
+                        continue
+                except Exception:
+                    _LOG.debug(
+                        "DEC12_ANSWERED_TEXT_SETTLE probe failed", exc_info=True,
+                    )
             metadata = dict(item.get("metadata") or {})
             metadata["queue_id"] = str(item["id"])
             # OCT14_PMID_DEDUP: re-attach the durable platform message id so the
@@ -857,9 +1471,21 @@ def restore_into_runner(runner: Any) -> int:
             runner._enqueue_fifo(item["session_key"], event, adapter)
             with _LOCK:
                 _started.add(item_id)
+            mark_started(item_id)
             restored += 1
         except Exception:
             # Keep the ledger entry for the next startup; a missing adapter or
             # temporarily invalid platform must never destroy user work.
             continue
     return restored
+
+
+def restore_session_into_runner(runner: Any, session_key: str) -> int:
+    """DEC11_QUEUE_SPOOL_AFTER_TURN: rebuild one session's head from the spool.
+
+    The live FIFO slot/overflow is a projection; the durable ledger is the
+    truth. A turn that dies under an invalidated run generation drops the
+    projection while the spool entry survives, and before this helper only a
+    gateway restart ever re-read it.
+    """
+    return restore_into_runner(runner, session_key=session_key)

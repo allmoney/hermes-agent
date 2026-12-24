@@ -539,6 +539,13 @@ def _hermetic_environment(tmp_path, monkeypatch):
     # tests/tools/test_lazy_deps.py overrides this var in both directions.
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
 
+    # state.db live-repair kill-switch: production refuses automatic
+    # schema/FTS repair unless HERMES_ALLOW_LIVE_FTS_REBUILD=1 (a multi-GB
+    # rebuild must never run inside the live gateway). Unit tests exercise
+    # the repair machinery on throwaway tmp_path databases, so opt in here;
+    # refusal-path behavior stays covered by tests that delenv this var.
+    monkeypatch.setenv("HERMES_ALLOW_LIVE_FTS_REBUILD", "1")
+
     # 5. Reset plugin singleton so tests don't leak plugins from
     #    ~/.hermes/plugins/ (which, per step 3, is now empty — but the
     #    singleton might still be cached from a previous test).
@@ -1724,6 +1731,37 @@ def _isolate_computer_use_approval_state():
             _cu_tool._session_auto_approve.clear()
     except Exception:
         pass
+
+
+_SPOOL_PATH_ORIG = None
+
+
+@pytest.fixture(autouse=True)
+def _restore_spool_path():
+    """Undo module-level ``spool._path`` reassignments after each test.
+
+    DEC23_TEST_SPOOL_PATH_ISOLATION: four queue tests
+    (dec10_spool_pmid_settle, dec11_answer_proof_settle,
+    dec11_queue_anchor_pmid_priority, dec11_queue_spool_after_turn) rebind
+    ``spool._path`` on the module itself instead of going through
+    ``monkeypatch``, so the lambda outlives the test and every later test in
+    the same interpreter reads someone else's tmp ledger. Measured: the pair
+    dec11_queue_spool_after_turn + test_gateway_command_dispatch_minimal fails
+    in that order (two "do this next" items) and passes reversed, while the
+    per-file runner in scripts/run_tests_parallel.py stays green.
+    """
+    global _SPOOL_PATH_ORIG
+    try:
+        from gateway import queued_prompt_spool as spool
+    except Exception:
+        yield
+        return
+    if _SPOOL_PATH_ORIG is None:
+        # First fixture entry precedes every test body, so this is pristine.
+        _SPOOL_PATH_ORIG = spool._path
+    yield
+    spool._path = _SPOOL_PATH_ORIG
+    spool._started.clear()
 
 
 @pytest.fixture(autouse=True)

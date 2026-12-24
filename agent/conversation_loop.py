@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import hashlib
 import os
 import random
 import re
@@ -228,10 +229,48 @@ def _moa_client_consumes_prepared_request(client: Any) -> bool:
     return callable(getattr(completions, "prepare", None))
 
 
+def _truncated_part_regenerates(earlier: str, later: str) -> bool:
+    """True when ``later`` re-generates ``earlier`` instead of continuing it.
+
+    HANDOFF_PATCH_SEP21_DUP_DRAFT_GUARD: a length-continuation fragment is only meant to be glued to
+    the text that continues it.  When the model answers the continuation nudge by
+    re-writing the whole answer from the top, the fragment and the final response
+    are two drafts of the SAME text and gluing them ships the duplicate to the user.
+    Live case 2026-09-19 (Telegram msg 1298120): one message carried two full
+    drafts, byte-identical for the first 395 characters (06:21 vs 06:31 in the
+    same table).  A genuine continuation resumes mid-sentence, so its head cannot
+    match the fragment head.
+    """
+    probe = 400
+    floor = 200
+    a = " ".join(earlier.split()).lower()[:probe]
+    b = " ".join(later.split()).lower()[:probe]
+    if len(a) < floor or len(b) < floor:
+        return False
+    prefix = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        prefix += 1
+    if prefix >= floor:
+        return True
+    import difflib
+
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
+
+
 def _join_truncated_parts(parts: List[str]) -> str:
     """Join continuation fragments, adding a newline where two would glue together (#78577)."""
-    joined = ""
+    deduped: List[str] = []  # HANDOFF_PATCH_SEP21_DUP_DRAFT_GUARD
     for part in parts:
+        # HANDOFF_PATCH_SEP21_DUP_DRAFT_GUARD: a re-generated draft supersedes the fragment it
+        # restates - never ship both (sep21 Telegram duplicate).
+        if deduped and _truncated_part_regenerates(deduped[-1], part):
+            deduped[-1] = part
+            continue
+        deduped.append(part)
+    joined = ""
+    for part in deduped:
         if joined and not joined[-1].isspace() and part and not part[0].isspace():
             joined += "\n"
         joined += part
@@ -1919,7 +1958,13 @@ def run_conversation(
             should_review_memory=_should_review_memory,
         )
 
-    while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
+    # DEC23_WALL_CLOCK_DEADLINE: bound the turn in wall-clock time too.  The
+    # counter alone let one Telegram turn burn 121-127 minutes while the whole
+    # /q backlog waited behind it.  Checked at the top of every iteration, so
+    # a turn that crosses its deadline stops after the current API call and
+    # falls into the same summary path as an exhausted iteration budget.
+    while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0
+           and not agent.iteration_budget.wall_clock_exceeded) or agent._budget_grace_call:
         _redirect_text = agent._drain_pending_redirect()
         if _redirect_text:
             _apply_active_turn_redirect(agent, messages, _redirect_text)
@@ -3272,8 +3317,24 @@ def run_conversation(
                     
                     # Check for x-openrouter-provider or similar metadata
                     if provider_name == "Unknown" and response:
-                        # Log all response attributes for debugging
-                        resp_attrs = {k: str(v)[:100] for k, v in vars(response).items() if not k.startswith('_')}
+                        # Log all response attributes for debugging.
+                        # vars() raises TypeError on slotted/namespace-less
+                        # objects — and this branch exists precisely to
+                        # DIAGNOSE a malformed response, so raising here
+                        # replaced the real provider error with a confusing
+                        # "vars() argument must have __dict__ attribute"
+                        # TypeError (non-retryable) and killed the retry.
+                        try:
+                            resp_attrs = {
+                                k: str(v)[:100]
+                                for k, v in vars(response).items()
+                                if not k.startswith("_")
+                            }
+                        except TypeError:
+                            resp_attrs = {
+                                "repr": str(response)[:200],
+                                "type": type(response).__name__,
+                            }
                         if agent.verbose_logging:
                             logging.debug(f"Response attributes for invalid response: {resp_attrs}")
                     
@@ -6899,6 +6960,37 @@ def run_conversation(
                         f"executing {_n_valid} valid call(s)"
                     )
                 elif invalid_tool_calls:
+                    # NOV26_EMPTY_NAME_SENTINEL: a call named "invalid_tool_call"
+                    # is OUR OWN repair of a blank function.name from the
+                    # provider (see agent_runtime_helpers._EMPTY_NAME_SENTINEL),
+                    # not a hallucination by the model. Do not spend the
+                    # 3-strike anti-hallucination budget on it: error-result
+                    # those calls and let the turn continue, exactly as the
+                    # mixed-batch path does.
+                    if all(
+                        n == "invalid_tool_call" for n in invalid_tool_calls
+                    ):
+                        agent._invalid_tool_retries = 0
+                        invalid_name = invalid_tool_calls[0]
+                        agent._buffer_vprint(
+                            "⚠️  Provider returned tool call(s) with empty name "
+                            "(repaired to 'invalid_tool_call') — erroring them, "
+                            "keeping the turn alive"
+                        )
+                        assistant_msg = agent._build_assistant_message(
+                            assistant_message, finish_reason
+                        )
+                        append_message(messages, assistant_msg)
+                        for tc in assistant_message.tool_calls:
+                            append_message(messages, {
+                                "role": "tool",
+                                "name": tc.function.name,
+                                "tool_call_id": tc.id,
+                                "content": "Tool name was empty (provider-side). "
+                                           "Please retry with an explicit tool name.",
+                            })
+                        continue
+
                     # Track retries for invalid tool calls
                     agent._invalid_tool_retries += 1
 
@@ -7908,9 +8000,19 @@ def run_conversation(
                     append_message(messages, interim_msg)
                     agent._emit_interim_assistant_message(interim_msg)
 
+                    # HANDOFF_PATCH_SEP21_ACK_PROVENANCE: no prompt or output
+                    # text in diagnostics; bind the nudge to its exact candidate.
+                    _ack_digest = hashlib.sha256(final_response.encode('utf-8')).hexdigest()
+                    logger.info(
+                        "intent_ack_continuation session=%s reason=immediate_action_heuristic attempt=%d candidate_sha256=%s",
+                        getattr(agent, 'session_id', None), codex_ack_continuations, _ack_digest,
+                    )
                     continue_msg = {
                         "role": "user",
                         "content": _CODEX_ACK_CONTINUATION_NUDGE,
+                        "_intent_ack_continuation_synthetic": True,
+                        "_continuation_reason": "immediate_action_heuristic",
+                        "_candidate_sha256": _ack_digest,
                     }
                     append_message(messages, continue_msg)
                     agent._session_messages = messages

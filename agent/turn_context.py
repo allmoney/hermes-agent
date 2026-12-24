@@ -25,6 +25,7 @@ move-and-name refactor with no semantic change.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import uuid
@@ -603,7 +604,21 @@ def build_turn_context(
         agent._compression_warning = None  # send once
 
     # NOTE: _turns_since_memory and _iters_since_skill are NOT reset here.
-    agent.iteration_budget = IterationBudget(agent.max_iterations)
+    # DEC23_WALL_CLOCK_DEADLINE: bound the turn in wall-clock time as well as
+    # in API calls.  The env bridge mirrors the config-authoritative pattern
+    # used for HERMES_MAX_ITERATIONS (agent.turn_wall_clock_seconds →
+    # HERMES_TURN_WALL_CLOCK_SECONDS); 0/absent keeps the legacy unbounded
+    # behaviour so subagents and tests are unaffected.
+    _wc_raw = os.getenv("HERMES_TURN_WALL_CLOCK_SECONDS", "").strip()
+    _wc_deadline = None
+    if _wc_raw:
+        try:
+            _wc_secs = int(_wc_raw)
+        except (TypeError, ValueError):
+            _wc_secs = 0
+        if _wc_secs > 0:
+            _wc_deadline = time.monotonic() + _wc_secs
+    agent.iteration_budget = IterationBudget(agent.max_iterations, deadline=_wc_deadline)
 
     # Log conversation turn start for debugging/observability.
     _preview_text = summarize_user_message_for_log(user_message)

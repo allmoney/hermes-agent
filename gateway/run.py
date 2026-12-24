@@ -705,6 +705,8 @@ def _format_exec_approval_fallback(
         + ", ".join(choices[:-1]) + f", or {choices[-1]}."
     )
 
+# DEC13_PROVIDER_ERROR_DIGEST
+# DEC13_QUEUE_RETRY_RESET
 # HANDOFF_PATCH_JUL02_FOOTER_PROVIDER
 # HANDOFF_PATCH_JUL03_FOOTER_PROVIDER_RETURN
 # HANDOFF_PATCH_JUL05_PROVIDER_ERROR_FORWARD
@@ -716,38 +718,27 @@ _GATEWAY_RATE_LIMIT_DETAIL_RE = re.compile(
 )
 
 
-def _gateway_provider_error_reply(text: str) -> str:
-    """Map raw provider/API errors to a short user-safe Telegram reply."""
-    if _GATEWAY_AUTH_ERROR_RE.search(text):
-        return (
-            "⚠️ Provider authentication failed. Check the configured credentials; "
-            "raw provider details are in the gateway logs."
-        )
-    if _GATEWAY_PROVIDER_POLICY_RE.search(text):
-        return (
-            "⚠️ The model provider rejected the request. I kept the raw provider "
-            "error out of chat; check gateway logs for details or try rephrasing."
-        )
-    if _GATEWAY_RATE_LIMIT_RE.search(text):
-        detail = text.strip()[:600]
-        if _GATEWAY_RATE_LIMIT_DETAIL_RE.search(detail):
-            return f"Provider rate limit:\n\n{detail}"
-        return f"The model provider is rate-limiting requests:\n\n{detail}"
-    if _GATEWAY_CONNECTION_ERROR_RE.search(text):
-        return (
-            "The model server is not responding — it looks like the configured "
-            "model endpoint is not running or is unreachable."
-        )
-    detail = text.strip()[:600]
-    return f"Provider error:\n\n{detail}"
+def _gateway_provider_error_reply_legacy_removed() -> None:
+    """Placeholder — the live mapping lives after ``_looks_like_gateway_provider_error``.
+
+    dec13: the original function here forwarded the raw envelope in its default
+    branch (jul05 patch). It was replaced by the digest-based version below so
+    pool cascades no longer leak raw JSON / request ids / provider footers into
+    chat. Kept as a named placeholder only to preserve the historical patch
+    markers above; never called.
+    """
+    return None
 
 
 _GATEWAY_PROVIDER_ERROR_SHAPE_RE = re.compile(
     r"^\s*(\W*\s*)?("
     r"api\s+(?:call\s+)?failed"
+    r"|provider\s+error"
     r"|provider\s+authentication\s+failed"
     r"|non-retryable\s+error"
     r"|rate\s+limited\s+after\s+\d+\s+retries"
+    r"|all\s+keys\s+exhausted"
+    r"|no\s+enabled\s+llm\s+keys"
     r"|error\s+code\s*:"
     r"|http\s*\d{3}\b"
     r"|incorrect\s+api\s+key"
@@ -765,6 +756,22 @@ _GATEWAY_PROVIDER_ERROR_SHAPE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# dec13: strong preambles that identify a provider envelope even when the body
+# is long (pool cascades append a raw JSON `data:` blob + a 🏁 provider footer,
+# easily 800+ chars). Those used to bypass the 400-char cap and reach Telegram
+# verbatim.
+_GATEWAY_PROVIDER_ERROR_LONG_OK_RE = re.compile(
+    r"^\s*(?:⚠️\s*)?("
+    r"api\s+(?:call\s+)?failed"
+    r"|provider\s+error\s*:"
+    r"|non-retryable\s+error"
+    r"|all\s+keys\s+exhausted"
+    r"|no\s+enabled\s+llm\s+keys"
+    r"|http\s*5\d{2}\b"
+    r")",
+    re.IGNORECASE,
+)
+
 
 def _looks_like_gateway_provider_error(text: str) -> bool:
     """True when text is infrastructure/provider failure, not normal content.
@@ -774,7 +781,10 @@ def _looks_like_gateway_provider_error(text: str) -> bool:
     HTTP status code:
 
     1. The text is short — real provider errors are 1–3 lines of envelope
-       text; assistant answers are usually longer.
+       text; assistant answers are usually longer. Long provider cascades
+       (``API call failed after 5 retries: HTTP 502: data: {...}``) are
+       recognised by a strong preamble instead, because the cap alone let
+       them through verbatim (dec13 live leak to Telegram).
     2. AND the error marker appears at the start of the message (optionally
        behind a punctuation/symbol prefix), not buried mid-paragraph in an
        explanation like "HTTP 404 means 'not found' — ...".
@@ -782,11 +792,105 @@ def _looks_like_gateway_provider_error(text: str) -> bool:
     if not text:
         return False
     body = str(text).strip()
+    if _GATEWAY_PROVIDER_ERROR_LONG_OK_RE.search(body):
+        return True
     # Provider failure envelopes are short. Assistant answers that happen
     # to mention HTTP status codes ("HTTP 404 means...") tend to be longer.
     if len(body) > 400 or body.count("\n") > 4:
         return False
     return bool(_GATEWAY_PROVIDER_ERROR_SHAPE_RE.search(body))
+
+
+_PROVIDER_DATA_JSON_RE = re.compile(r"\bdata:\s*(\{.*)", re.IGNORECASE | re.DOTALL)
+_PROVIDER_REQUEST_ID_RE = re.compile(r"\(?\s*request\s+id\s*:\s*[^)\s]+\)?", re.IGNORECASE)
+_PROVIDER_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def _gateway_provider_error_digest(text: str) -> str:
+    """Extract a short human-readable cause from a raw provider envelope.
+
+    Never returns the raw JSON body, request ids, provider billing URLs or the
+    ``🏁 provider · date`` footer. Chat gets a cause; logs keep the raw text.
+    """
+    body = str(text or "").strip()
+    body = re.sub(r"^(?:⚠️\s*)?provider\s+error\s*:\s*", "", body, flags=re.IGNORECASE).strip()
+    # Drop the footer line the pool appends (🏁tokenrouter.com · 📅2026-01 · ~).
+    lines = [
+        ln.rstrip()
+        for ln in body.splitlines()
+        if ln.strip() and not ln.strip().startswith("🏁")
+    ]
+    body = "\n".join(lines).strip()
+
+    # Unwrap `... HTTP 502: data: {"error": {...}}` into its message field.
+    match = _PROVIDER_DATA_JSON_RE.search(body)
+    if match:
+        raw = match.group(1)
+        depth = 0
+        end = None
+        for idx, ch in enumerate(raw):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = idx + 1
+                    break
+        candidate = raw[:end] if end else raw[:2000]
+        try:
+            obj = json.loads(candidate)
+            err = obj.get("error") if isinstance(obj, dict) else None
+            msg = err.get("message") if isinstance(err, dict) else str(err or "")
+            if msg:
+                body = str(msg)
+            else:
+                body = candidate
+        except Exception:
+            body = candidate
+
+    body = _PROVIDER_REQUEST_ID_RE.sub("", body)
+    body = _PROVIDER_URL_RE.sub("", body)
+    body = re.sub(r"\s+", " ", body).strip(" :;,-")
+    if len(body) > 180:
+        body = body[:177].rstrip() + "…"
+    return body
+
+
+def _gateway_provider_error_reply(text: str) -> str:
+    """Map raw provider/API errors to a short user-safe Telegram reply."""
+    if _GATEWAY_AUTH_ERROR_RE.search(text):
+        return (
+            "⚠️ Provider authentication failed. Check the configured credentials; "
+            "raw provider details are in the gateway logs."
+        )
+    if _GATEWAY_PROVIDER_POLICY_RE.search(text):
+        return (
+            "⚠️ The model provider rejected the request. I kept the raw provider "
+            "error out of chat; check gateway logs for details or try rephrasing."
+        )
+    if _GATEWAY_RATE_LIMIT_RE.search(text):
+        detail = _gateway_provider_error_digest(text)
+        if _GATEWAY_RATE_LIMIT_DETAIL_RE.search(text) and "data:" not in text.lower():
+            # Keep the actionable quota hint (reset time / balance pointer) but
+            # only when it is not wrapped in a raw JSON envelope.
+            return f"Provider rate limit:\n\n{detail}"
+        return f"The model provider is rate-limiting requests:\n\n{detail}"
+    if _GATEWAY_CONNECTION_ERROR_RE.search(text):
+        return (
+            "The model server is not responding — it looks like the configured "
+            "model endpoint is not running or is unreachable."
+        )
+    # dec13: default must NOT forward the raw envelope. The jul05 patch did
+    # that to keep billing/402 detail actionable, but a pool cascade body
+    # ("All keys exhausted ... data: {...}" + footer) is not actionable — it
+    # is JSON noise with request ids. Cause goes to chat; raw goes to logs.
+    digest = _gateway_provider_error_digest(text)
+    if digest:
+        return (
+            "⚠️ Провайдер не отдал ответ: "
+            f"{digest}\nПодробности — в логах шлюза."
+        )
+    return "⚠️ Провайдер не отдал ответ. Подробности — в логах шлюза."
 
 
 def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
@@ -825,6 +929,25 @@ def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
     redacted = _redact_gateway_user_facing_secrets(str(text))
     if _looks_like_gateway_provider_error(redacted):
         return _gateway_provider_error_reply(redacted)
+    # dec13: a 200-OK answer made of repeated service tokens is not prose. Do
+    # not deliver it to chat and do not let it look like a completed task.
+    try:
+        from gateway.response_filters import (
+            DEGENERATE_REPLY_PREFIX,
+            is_degenerate_model_output,
+        )
+
+        if is_degenerate_model_output(redacted):
+            logger.warning(
+                "Degenerate model output suppressed at gateway boundary (len=%d)",
+                len(redacted),
+            )
+            return (
+                DEGENERATE_REPLY_PREFIX + " (нечитаемый текст). "
+                "Ответ не считается выполнением задачи; подробности — в логах шлюза."
+            )
+    except Exception:
+        logger.debug("degenerate-output guard failed open", exc_info=True)
     return redacted
 
 
@@ -2050,6 +2173,17 @@ def _bridge_max_turns_from_config(home: "Path") -> None:
     agent_cfg = cfg.get("agent", {})
     if isinstance(agent_cfg, dict) and "max_turns" in agent_cfg:
         os.environ["HERMES_MAX_ITERATIONS"] = str(agent_cfg["max_turns"])
+    # DEC23_WALL_CLOCK_DEADLINE: same per-turn re-bridge for the wall-clock cap
+    # so a config.yaml edit lands without a gateway restart.
+    if isinstance(agent_cfg, dict) and "turn_wall_clock_seconds" in agent_cfg:
+        os.environ["HERMES_TURN_WALL_CLOCK_SECONDS"] = str(
+            agent_cfg["turn_wall_clock_seconds"]
+        )
+    # DEC23_QUEUED_ITEM_ITERATION_CAP: per-/q-item iteration ceiling.
+    if isinstance(agent_cfg, dict) and "queued_max_iterations" in agent_cfg:
+        os.environ["HERMES_QUEUED_MAX_ITERATIONS"] = str(
+            agent_cfg["queued_max_iterations"]
+        )
     # config-authoritative knobs for the session-search index (config.yaml
     # sessions.* wins over stale env; env stays the cross-process carrier).
     sessions_cfg = cfg.get("sessions", {})
@@ -2067,6 +2201,26 @@ def _current_max_iterations() -> int:
         return int(os.getenv("HERMES_MAX_ITERATIONS", "500"))
     except (TypeError, ValueError):
         return 500
+
+
+# DEC23_QUEUED_ITEM_ITERATION_CAP: a queued /q item ran with the full
+# interactive budget (200 iterations measured live → 121-127 minutes for one
+# item, with the rest of the queue waiting behind it).  A queued item is a
+# single self-contained task, not an open-ended conversation: cap it so one
+# item can never own the session for hours.  Env override keeps it testable.
+_QUEUED_ITEM_MAX_ITERATIONS_DEFAULT = 40
+
+
+def _queued_item_max_iterations(base: int) -> int:
+    """Cap the iteration budget for a queued (/q) follow-up turn."""
+    try:
+        cap = int(os.getenv("HERMES_QUEUED_MAX_ITERATIONS", "").strip()
+                  or _QUEUED_ITEM_MAX_ITERATIONS_DEFAULT)
+    except (TypeError, ValueError):
+        cap = _QUEUED_ITEM_MAX_ITERATIONS_DEFAULT
+    if cap <= 0:
+        return base
+    return min(base, cap)
 
 
 from contextlib import contextmanager as _contextmanager
@@ -2356,6 +2510,16 @@ if _config_path.exists():
         if _agent_cfg and isinstance(_agent_cfg, dict):
             if "max_turns" in _agent_cfg:
                 os.environ["HERMES_MAX_ITERATIONS"] = str(_agent_cfg["max_turns"])
+            # DEC23_WALL_CLOCK_DEADLINE: wall-clock cap for one turn.
+            if "turn_wall_clock_seconds" in _agent_cfg:
+                os.environ["HERMES_TURN_WALL_CLOCK_SECONDS"] = str(
+                    _agent_cfg["turn_wall_clock_seconds"]
+                )
+            # DEC23_QUEUED_ITEM_ITERATION_CAP: per-/q-item iteration ceiling.
+            if "queued_max_iterations" in _agent_cfg:
+                os.environ["HERMES_QUEUED_MAX_ITERATIONS"] = str(
+                    _agent_cfg["queued_max_iterations"]
+                )
             if "gateway_timeout" in _agent_cfg:
                 os.environ["HERMES_AGENT_TIMEOUT"] = str(_agent_cfg["gateway_timeout"])
             if "gateway_turn_lease_timeout" in _agent_cfg:
@@ -3384,6 +3548,64 @@ def _is_control_interrupt_message(message: Optional[str]) -> bool:
     return normalized in _CONTROL_INTERRUPT_MESSAGES
 
 
+def _queued_first_reply_anchor(current_anchor, queue_anchor, user_reply_to=None):
+    """DEC11_CURRENT_ANCHOR_WINS + DEC11_USER_REPLY_WINS: чей anchor цитирует ответ.
+
+    Приоритет:
+    1. ``user_reply_to`` — явный Telegram-reply пользователя: он сам указал,
+       на какое сообщение отвечает, и это сильнее любой нашей догадки
+       (dec11 00:18:56: два inbound'а подряд, ответ уехал под чужой anchor).
+    2. ``current_anchor`` — сообщение, которое реально обслуживал этот ход.
+    3. ``queue_anchor`` — fallback: он принадлежит следующей, ещё не
+       выполненной задаче, и цитата на неё уводит к чужому вопросу.
+    """
+    return user_reply_to or current_anchor or queue_anchor
+
+
+def _queued_item_reply_anchor(queue_anchor, user_reply_to=None):
+    """HANDOFF_PATCH_DEC16_QUEUED_ITEM_ANCHOR: цитата принадлежит ЭЛЕМЕНТУ.
+
+    Приоритет ровно два источника, третьего нет намеренно:
+
+    1. ``user_reply_to`` — явный reply пользователя (на что он нажал «ответ»).
+    2. ``queue_anchor`` — сообщение, под которое сформирован этот ответ
+       (persisted ``metadata.queue_reply_anchor`` элемента, а при enqueue —
+       его ``platform_message_id``).
+    3. иначе ``None`` — сообщение уходит БЕЗ цитаты.
+
+    Живой случай 16.12 (аудит tg-anchor-audit): элемент простоял в FIFO ~67
+    минут; при флаше ``_queued_first_reply_anchor(event_message_id, queue_anchor)``
+    отдавал ``event_message_id`` — id более нового входящего, — и бабл старой
+    задачи приклеился к чужому вопросу («ответ на задачу, которую не видел»).
+    Соседний anchor здесь не fallback: лучше отправить без цитаты, чем подписать
+    ответ чужой задачей.
+    """
+    return user_reply_to or queue_anchor or None
+
+
+def _queued_user_reply_to(pending_event, source):
+    """HANDOFF_PATCH_DEC13_NO_SELF_QUOTE: reply пользователя — только если он на СВОЁ.
+
+    Живой случай 13.12: оператор ответил на отчёт агента и написал задачу.
+    `_queued_first_reply_anchor(..., user_reply_to=202231)` вернул 202231 —
+    отчёт агента, — и первый бабл нового хода процитировал сам себя вместо
+    сообщения с задачей (anchor 202311). Если pmid reply принадлежит нашему
+    исходящему сообщению, отбрасываем его и уступаем anchor задачи.
+    """
+    reply_to = getattr(pending_event, "reply_to_message_id", None)
+    if not reply_to:
+        return None
+    try:
+        from gateway.tg_anchor_audit import is_outgoing
+
+        chat_id = getattr(source, "chat_id", "") or ""
+        if is_outgoing(chat_id, reply_to):
+            return None
+    except Exception:
+        pass
+    return reply_to
+
+
 def _strip_response_attachments_for_direct_send(response: str, adapter) -> str:
     """Return the visible text portion of a response before direct send().
 
@@ -3985,6 +4207,31 @@ def _normalize_empty_agent_response(
         if agent_result.get("partial"):
             err = agent_result.get("error", "processing incomplete")
             return f"⚠️ Processing stopped: {str(err)[:200]}. Try again."
+        # DIAG_PATCH_NOV05_RESULT_TRACE: the user-visible outcome above is a
+        # generic "no response was generated" placeholder, but the reason the
+        # turn came back empty is invisible — final_response may be blank,
+        # whitespace, a bare [SILENT], or text the filter dropped. Log the
+        # shape (length, repr head, keys, finish reason) so the next occurrence
+        # is diagnosable from the log instead of guessed at. Diagnostic only:
+        # no behaviour change, no extra delivery.
+        try:
+            _fr = agent_result.get("final_response")
+            _fr_s = "" if _fr is None else str(_fr)
+            logger.warning(
+                "DIAG_NOV05 empty-turn: api_calls=%s len(final_response)=%s "
+                "head=%r finish=%r keys=%s",
+                api_calls,
+                len(_fr_s),
+                _fr_s[:200],
+                agent_result.get("finish_reason"),
+                sorted(k for k in agent_result.keys() if k in (
+                    "failed", "partial", "interrupted", "error",
+                    "final_response", "api_calls", "finish_reason",
+                    "messages", "tool_calls",
+                )),
+            )
+        except Exception:
+            pass
         return (
             "⚠️ Processing completed but no response was generated. "
             "This may be a transient error — try sending your message again."
@@ -5313,6 +5560,11 @@ class TurnRunner:
             combined_ephemeral = (combined_ephemeral + "\n\n" + cfg_channel_prompt).strip()
 
         max_iterations = _current_max_iterations()
+        # DEC23_QUEUED_ITEM_ITERATION_CAP: a queued (/q) follow-up turn runs
+        # under its own ceiling instead of the whole interactive budget.
+        _mi_override = getattr(ctx, "max_iterations_override", None)
+        if _mi_override and int(_mi_override) > 0:
+            max_iterations = min(max_iterations, int(_mi_override))
 
         try:
             model, runtime_kwargs = self._runner._resolve_session_agent_runtime(
@@ -6479,8 +6731,13 @@ class TurnRunner:
                 result, final_response or "", history_len=len(agent_history),
             )
             final_response = _sanitize_gateway_final_response(ctx.source.platform, final_response)
-            if not final_response:
-                final_response = f"⚠️ {result['error']}" if result.get("error") else ""
+            if not final_response and result.get("error"):
+                # dec13: the composed fallback used to skip sanitization, so a
+                # raw `API call failed after 5 retries: HTTP 502: data: {...}`
+                # reached Telegram verbatim. Sanitize the composed text too.
+                final_response = _sanitize_gateway_final_response(
+                    ctx.source.platform, f"⚠️ {result['error']}"
+                )
             return {
                 "final_response": final_response,
                 "messages": result.get("messages", []),
@@ -7067,6 +7324,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._session_db_pinned: Any = _SESSION_DB_UNPINNED
         self._session_db_handles: Dict[Path, Any] = {}
         self._session_db_handles_lock = threading.Lock()
+        # NOV19_PATCH:session-db-lock-retry:v1 — per-path monotonic deadline
+        # before a transient-lock None cache entry may be retried.
+        self._session_db_lock_retry_at: Dict[Path, float] = {}
+        self._SESSION_DB_LOCK_RETRY_S = 30.0
         try:
             self._open_session_db_for_active_scope(raise_on_error=True)
         except Exception as e:
@@ -7199,13 +7460,34 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         per command; ``raise_on_error=True`` (construction-time priming)
         propagates the failure instead so ``__init__`` can record
         ``_session_db_init_error`` for the #88235 broadcast.
+
+        NOV19_PATCH:session-db-lock-retry:v1 — a ``None`` cached because of a
+        TRANSIENT lock/busy failure is retried after a cooldown instead of
+        pinning the gateway to "no persistence" for its whole lifetime.
+        nov19: a health-watchdog deep scan held the write lock at startup,
+        init failed with "database is locked", and every turn afterwards ran
+        unpersisted until a manual restart — even though the lock cleared
+        minutes later. Non-lock failures (corrupt/malformed) still cache
+        ``None`` permanently: retrying those per access would storm a broken
+        store.
         """
         from hermes_state import AsyncSessionDB, SessionDB, _default_db_path
 
         path = Path(_default_db_path())
         with self._session_db_handles_lock:
             if path in self._session_db_handles:
-                return self._session_db_handles[path]
+                cached = self._session_db_handles[path]
+                if cached is not None:
+                    return cached
+                # NOV19_PATCH:session-db-lock-retry:v1 — only a TRANSIENT
+                # lock/busy None is retryable, and only after the cooldown.
+                # A non-lock None (corrupt/malformed) stays cached for the
+                # process lifetime, exactly as before the patch. Never retry
+                # for raise_on_error priming (startup diagnostics must see
+                # the original failure).
+                retry_at = getattr(self, "_session_db_lock_retry_at", {}).get(path)
+                if retry_at is None or raise_on_error or time.monotonic() < retry_at:
+                    return None
             db = None
             try:
                 db = AsyncSessionDB(SessionDB())
@@ -7213,6 +7495,34 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if raise_on_error:
                     raise
                 logger.warning("SQLite session store not available: %s", e)
+                # NOV19_PATCH:session-db-lock-retry:v1
+                err = str(e).lower()
+                if "locked" in err or "busy" in err:
+                    if not hasattr(self, "_session_db_lock_retry_at"):
+                        self._session_db_lock_retry_at = {}
+                        self._SESSION_DB_LOCK_RETRY_S = 30.0
+                    self._session_db_lock_retry_at[path] = (
+                        time.monotonic() + self._SESSION_DB_LOCK_RETRY_S
+                    )
+                    logger.warning(
+                        "SessionDB open failed on a transient lock (%s); "
+                        "will retry in %.0fs instead of disabling persistence "
+                        "for the whole run",
+                        e,
+                        self._SESSION_DB_LOCK_RETRY_S,
+                    )
+            if db is not None:
+                # NOV19_PATCH:session-db-lock-retry:v1 — a successful reopen
+                # clears the startup degradation flag so later diagnostics
+                # stop reporting a failure that has healed.
+                getattr(self, "_session_db_lock_retry_at", {}).pop(path, None)
+                if getattr(self, "_session_db_init_error", None):
+                    logger.info(
+                        "SessionDB reopened successfully after startup failure "
+                        "(%s); persistence restored",
+                        self._session_db_init_error,
+                    )
+                    self._session_db_init_error = None
             self._session_db_handles[path] = db
             return db
 
@@ -7731,18 +8041,63 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return False
         # Runs off-loop (always via asyncio.to_thread); use the sync handle.
         session_db = getattr(session_db, "_db", session_db)
+        # HANDOFF_PATCH_DEC20_TOPIC_MODE_OFFLOOP: this method is ALSO reached
+        # synchronously from the Telegram adapter's text-batch key
+        # (_handle_text_message -> _enqueue_text_event -> _text_batch_key ->
+        # _apply_topic_recovery), i.e. ON the asyncio event loop. While a big
+        # session compacts (archive_and_compact holds the SessionDB lock for
+        # tens of seconds) the sync read below stalled the loop and tripped the
+        # loop-liveness watchdog (exit 75; 3 watchdog hard-exits on 2026-12-20).
+        # Read in a worker thread with a bounded wait + short TTL cache.
+        key = (str(source.chat_id), str(source.user_id))
+        cache = getattr(self, "_topic_mode_read_cache", None)
+        if cache is None:
+            cache = {}
+            self._topic_mode_read_cache = cache
+        cached = cache.get(key)
+        if cached is not None and (time.monotonic() - cached[1]) < 15.0:
+            return cached[0]
+        inflight = getattr(self, "_topic_mode_read_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._topic_mode_read_inflight = inflight
+        future = inflight.get(key)
+        if future is None or future.done():
+            pool = getattr(self, "_topic_mode_read_pool", None)
+            if pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                pool = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="topic-mode-read"
+                )
+                self._topic_mode_read_pool = pool
+
+            def _read_topic_mode():
+                try:
+                    return session_db.is_telegram_topic_mode_enabled(
+                        chat_id=key[0],
+                        user_id=key[1],
+                    )
+                except Exception:
+                    logger.debug(
+                        "Failed to read Telegram topic mode state", exc_info=True
+                    )
+                    return False
+
+            future = pool.submit(_read_topic_mode)
+            inflight[key] = future
         try:
-            raw = session_db.is_telegram_topic_mode_enabled(
-                chat_id=str(source.chat_id),
-                user_id=str(source.user_id),
-            )
+            raw = future.result(timeout=2.0)
         except Exception:
-            logger.debug("Failed to read Telegram topic mode state", exc_info=True)
-            return False
+            # Never stall the event loop on a state read: serve the last known
+            # answer (False when cold) and let the worker finish in the back.
+            return cached[0] if cached is not None else False
         # Only honor a real True from the SessionDB. Any other value
         # (including MagicMock instances from test fixtures that didn't
         # opt into topic mode) means topic mode is off for this chat.
-        return raw is True
+        value = raw is True
+        cache[key] = (value, time.monotonic())
+        return value
 
     # Telegram's General (pinned top) topic in forum-enabled private chats.
     # Bot API behavior varies: some clients omit message_thread_id for
@@ -8855,11 +9210,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     def _queue_during_drain_enabled(
         self, busy_input_mode: Optional[str] = None
     ) -> bool:
-        # Both "queue" and "steer" modes imply the user doesn't want messages
-        # to be lost during restart — queue them for the newly-spawned gateway
-        # process to pick up.  "interrupt" mode drops them (current behaviour).
-        mode = busy_input_mode or self._busy_input_mode
-        return self._restart_requested and mode in {"queue", "steer"}
+        # DEC11_DRAIN_ALWAYS_QUEUE: во время drain (restart/stop) сообщению
+        # некуда больше деться — адаптер и гейтвей умирают, а `interrupt`
+        # режим раньше просто ОТБРАСЫВАЛ входящие («interrupt mode drops
+        # them»). Потеря необратима: dec11 14:08/14:21 и серия «не попали в
+        # очередь» пришлись ровно на окна рестарта. Durable-спул переживает
+        # рестарт, а boot-drain вернёт элемент первым ходом — поэтому в drain
+        # ставим в очередь ВСЕГДА, независимо от busy_input_mode.
+        return bool(
+            getattr(self, "_restart_requested", False)
+            or getattr(self, "_draining", False)
+        )
 
     # -------- /queue FIFO helpers --------------------------------------
     # /queue must produce one full agent turn per invocation, in FIFO
@@ -8874,8 +9235,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
     def _enqueue_fifo(self, session_key: str, queued_event: "MessageEvent", adapter: Any) -> None:
         """Append a /queue event to the FIFO chain for a session."""
+        # DEC09_QUEUE_NO_SILENT_LOSS: a missing transport adapter (Telegram
+        # polling reconnect, unregistered route) used to abort BEFORE the spool
+        # write, so the /q item vanished while the caller still answered
+        # "Queued for the next turn". Publish durably first — the boot drain /
+        # the next inbound message dispatches a spool-only item.
         if adapter is None:
-            return
+            logger.warning(
+                "DEC09_QUEUE_ADAPTER_MISSING: durable-only enqueue for %s",
+                session_key,
+            )
         # Publish before making the event runnable. The stable id is carried
         # in metadata so a restart restores the same item without duplication.
         try:
@@ -8898,7 +9267,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 _meta["quoted_message_id"] = str(_quoted_id)
                 _quoted_text = getattr(queued_event, "reply_to_text", None)
                 if _quoted_text:
-                    _meta["quoted_message_text"] = str(_quoted_text)[:4000]
+                    # OCT15_FULL_REPLY_QUOTE (v2): raised 4000 -> 16000. Telegram
+                    # caps one message at 4096 chars, so 4000 already covered any
+                    # single-message reply; the wider ceiling additionally covers
+                    # composed/forwarded quotes and future platforms without
+                    # truncating a task's actionable tail (the original bug).
+                    _meta["quoted_message_text"] = str(_quoted_text)[:16000]
                 for _attr, _key in (
                     ("reply_to_author_id", "quoted_author_id"),
                     ("reply_to_author_name", "quoted_author_name"),
@@ -8940,6 +9314,83 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
         else:
             pending_slot[session_key] = queued_event
+        # HANDOFF_PATCH_NOV23_ENQUEUE_WAKE: publishing the durable item is not
+        # delivery. Before this wake a /q added to an IDLE session sat until the
+        # user sent another message: the only drains were the post-turn dequeue
+        # (needs a finishing turn), the boot drain (needs a restart), and the
+        # cap-path self-wake (needs _MAX_INTERRUPT_DEPTH). Evidence: item
+        # f8d2f7b8602b enqueued 2026-11-22 18:53:26 in a process that stayed up
+        # until 08:04 next morning — zero user rows in the transcript, so the
+        # prompt was never handed to the agent. The waker pops the slot only
+        # when the head carries a queue_id and a turn is not already running
+        # (one task per session), so a genuinely busy session keeps its FIFO
+        # order and this cannot double-run the item.
+        if not self._session_turn_active(session_key):
+            self._schedule_queued_retry(session_key, adapter)
+
+    def _session_turn_active(self, session_key: str) -> bool:
+        """True when a turn already owns this session.
+
+        Mirrors the gateway's own busy predicate at the inbound dispatch site:
+        ``state.turn.agent is not None``. The ``_AGENT_PENDING_SENTINEL``
+        placeholder counts as busy too — a turn that has been claimed but has
+        not started yet still owns the session, and starting a second turn
+        there would race the first one's claim.
+        """
+        state = self._peek_session_state(session_key)
+        return state is not None and state.turn.agent is not None
+
+    _REDIRECT_MAX_TURN_AGE_S = 120.0
+
+    def _turn_fresh_for_redirect(self, state, max_age: float | None = None) -> bool:
+        """DEC11_REDIRECT_STALE_GUARD: доедет ли redirect до модели.
+
+        redirect применяется только на СЛЕДУЮЩЕЙ итерации хода. Если ход
+        висит на длинной tool-команде и его снимет stale-eviction, текст не
+        попадёт в messages и пропадёт вместе с ходом (dec11: 200713/200721
+        ушли в redirect трёхчасового хода, ход убили — задачи исчезли, в
+        спуле их нет). Свежий ход — redirect, затянувшийся — durable FIFO.
+        """
+        try:
+            started = float(getattr(getattr(state, "turn", None), "started_ts", 0.0) or 0.0)
+        except Exception:
+            return False
+        if started <= 0:
+            return False
+        limit = self._REDIRECT_MAX_TURN_AGE_S if max_age is None else max_age
+        return (time.time() - started) <= limit
+
+    def _pending_start_ack(self, session_key: str, event: "MessageEvent") -> Optional[str]:
+        """Подтверждение приёма, пока слот захвачен, а ход ещё не стартовал.
+
+        HANDOFF_PATCH_DEC04_PENDING_START_ACK. Инцидент 04.12 07:47 UTC:
+        сессия висела в `initializing` (`turn.agent is _AGENT_PENDING_SENTINEL`),
+        пользователь прислал `/q` и не получил ни ack, ни записи в журнале
+        очереди — сообщение молча легло в pending, а в чате был только
+        прогресс-бар «Working — N min — initializing».
+
+        Возвращает текст, который gateway отправит обычным ответом. Кулдаун
+        тот же, что у busy-ack (30 с), чтобы серия сообщений не спамила.
+        """
+        if os.environ.get("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true").strip().lower() not in (
+            "1", "true", "yes", "on"
+        ):
+            return None
+        now = time.time()
+        state = self._session_state(session_key)
+        last = getattr(state.turn, "busy_ack_ts", 0) or 0
+        if last and now - last < 30:
+            return None
+        state.turn.busy_ack_ts = now
+        if (event.get_command() or "") == "q":
+            return (
+                "⏳ Принял — агент ещё запускается (initializing). "
+                "Задача в очереди, пойдёт следующей, как только слот освободится."
+            )
+        return (
+            "⏳ Принял — агент ещё запускается (initializing). "
+            "Сообщение пойдёт следующим, как только слот освободится."
+        )
 
     def _retain_queued_event_after_abort(
         self,
@@ -8957,6 +9408,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if displaced is not None:
             self._session_state(session_key).conversation.queued_events.insert(0, displaced)
         slot[session_key] = event
+        # DEC13_QUEUE_RETRY_RESET: «начата» = «в работе сейчас». После аборта
+        # элемент снова ждёт, поэтому durable-метку надо снять, иначе /q
+        # навсегда показывает 🔒 у задач, которые уже не выполняются.
+        try:
+            from gateway.queued_prompt_spool import clear_started
+
+            clear_started((getattr(event, "metadata", None) or {}).get("queue_id"),
+                          reason="turn_aborted")
+        except Exception:
+            logger.debug("queue started-reset failed on abort", exc_info=True)
         logger.warning(
             "Retained queued event for %s after interrupted follow-up",
             session_key or "?",
@@ -9039,12 +9500,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         from gateway.queued_prompt_spool import (
             ack,
             mark_served,
+            queued_turn_capped,
             queued_turn_served,
             queued_turn_should_retry,
             queued_turn_succeeded,
         )
         if queued_turn_should_retry(result):
             await self._requeue_provider_failed_event(session_key, adapter, event)
+        elif queued_turn_capped(result):
+            # DEC23_CAP_CONTINUATION: capped turn = pause, not delivery.
+            await self._requeue_capped_event(session_key, adapter, event)
         elif queued_turn_succeeded(result):
             ack(queue_id)
         elif queued_turn_served(result):
@@ -9103,6 +9568,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 self._retain_queued_event_after_abort(session_key, adapter, event)
                 raise
 
+        # DEC09_QUEUE_WAKE_NO_LOOP: the wake is a latency optimisation, not
+        # durability. The item is already in the durable spool (and the pending
+        # slot), so the boot drain or the next inbound message delivers it when
+        # no loop is running. Synchronous callers (tests that invoke
+        # _enqueue_fifo outside the gateway's asyncio loop) used to die here
+        # with ``RuntimeError: no running event loop``, which masked the
+        # FIFO-behaviour assertions those tests exist to check.
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            logger.debug(
+                "DEC09_QUEUE_WAKE_NO_LOOP: skip wake for %s (durable spool "
+                "retains the item for the next inbound message / boot drain)",
+                session_key,
+            )
+            return
         task = asyncio.create_task(_wake(), name=f"queued-retry:{session_key}")
         tasks[session_key] = task
 
@@ -9119,6 +9600,60 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
 
         task.add_done_callback(_done)
+
+    async def _requeue_capped_event(
+        self,
+        session_key: str,
+        adapter: Any,
+        event: "MessageEvent",
+    ) -> bool:
+        """DEC23_CAP_CONTINUATION: keep a capped /q item at FIFO head and re-wake it.
+
+        The 40-iteration cap (DEC23_QUEUED_ITEM_ITERATION_CAP) ended a turn
+        mid-work; the item is unfinished, not delivered.  Before this helper a
+        capped turn fell into the generic "keeping pending" branch: the item
+        survived on disk but nothing woke it, so the backlog advanced only when
+        the user typed "продолжай" — measured 2026-12-24, 118 pending items,
+        11 of them falsely closed as served by one tick reply.
+
+        Contract: same durable queue id, back to the live FIFO slot at head
+        (never overtaken by later items), started-mark cleared, self-wake
+        scheduled exactly like the provider-failure path.  Capped twice in a
+        row is a signal the budget is too small for this item, so it is parked
+        with an explicit warning instead of spinning the wake loop.
+        """
+        metadata = getattr(event, "metadata", None) or {}
+        attempts = int(metadata.get("queue_cap_continuation_attempt", 0))
+        if adapter is None or not hasattr(adapter, "_pending_messages"):
+            return False
+        metadata["queue_cap_continuation_attempt"] = attempts + 1
+        event.metadata = metadata
+        try:
+            from gateway.queued_prompt_spool import clear_started
+
+            clear_started(
+                metadata.get("queue_id"), reason="cap_continuation"
+            )
+        except Exception:
+            logger.debug("queue started-reset failed on cap continuation", exc_info=True)
+        slot = adapter._pending_messages
+        displaced = slot.get(session_key)
+        if displaced is not None and displaced is not event:
+            self._session_state(session_key).conversation.queued_events.insert(0, displaced)
+        slot[session_key] = event
+        logger.warning(
+            "Queued turn %s hit the iteration cap; continuing at FIFO head (%d)",
+            metadata.get("queue_id"), attempts + 1,
+        )
+        if attempts + 1 >= 5:
+            logger.error(
+                "Queued turn %s hit the iteration cap %d times; parked pending "
+                "for the next inbound (budget too small for this item)",
+                metadata.get("queue_id"), attempts + 1,
+            )
+            return True
+        self._schedule_queued_retry(session_key, adapter)
+        return True
 
     async def _requeue_provider_failed_event(
         self,
@@ -9149,6 +9684,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return True
         metadata["queue_provider_retry_attempt"] = attempts + 1
         event.metadata = metadata
+        # DEC13_QUEUE_RETRY_RESET: retry scheduled -> the item is waiting, not
+        # in flight. Without this the durable «начата» mark survived every
+        # provider failure forever and /q accumulated dozens of false 🔒 rows.
+        try:
+            from gateway.queued_prompt_spool import clear_started
+
+            clear_started(metadata.get("queue_id"), reason="provider_retry")
+        except Exception:
+            logger.debug("queue started-reset failed on provider retry", exc_info=True)
         await asyncio.sleep(5 * (2 ** attempts))
         slot = adapter._pending_messages
         displaced = slot.get(session_key)
@@ -9217,8 +9761,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     def _durable_queue_depth(self, session_key: str, *, adapter: Any = None) -> int:
         """Return pending /queue count from the durable spool when available."""
         try:
-            from gateway.queued_prompt_spool import pending
+            from gateway.queued_prompt_spool import pending, reconcile_delivered
 
+            # HANDOFF_PATCH_NOV17_RECONCILE_DELIVERED: an entry whose answer is
+            # already in the transcript is not pending work. Without this sweep
+            # the "(N still to answer)" counter keeps answered entries forever
+            # (live nov17: 17 of 122).
+            try:
+                reconcile_delivered(session_key)
+            except Exception:
+                pass
             items = pending()
             ids = {
                 str(item.get("id"))
@@ -10272,7 +10824,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     # could grow the overflow list unboundedly.  32 turns of queued
     # follow-ups is far beyond any realistic conversational backlog while
     # still small enough to never threaten memory.
-    _BUSY_QUEUE_MAX_PENDING = 32
+    # HANDOFF_PATCH_DEC20_BUSY_CAP: 32 was smaller than the restored durable
+    # /q backlog (135 items on 2026-12-20), so _queue_depth() was always over
+    # the cap and EVERY new user message was silently dropped
+    # ("Dropping busy-mode follow-up ... pending queue at cap (32)"; live
+    # 11:45 MSK a real 37-char message was lost).  The durable spool is the
+    # source of truth and it is restored into this FIFO, so the in-memory cap
+    # must be able to hold the backlog plus fresh follow-ups.
+    _BUSY_QUEUE_MAX_PENDING = 512
 
     def _queue_or_replace_pending_event(self, session_key: str, event: MessageEvent) -> None:
         adapter = self._adapter_for_source(event.source)
@@ -10368,6 +10927,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return (enriched_text or text).strip()
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
+        # INBOUND_WAL_DEC10: busy-путь (сообщение пришло во время чужого хода)
+        # не проходит через _handle_message и живёт только в памяти
+        # (_pending_messages / queued_events). Именно так 09.12 потерялось
+        # сообщение: ход убили по idle-timeout. Пишем полный текст ДО всего.
+        try:
+            from gateway.inbound_wal import record_ingress
+            event._inbound_wal_id = record_ingress(event, event.source)
+        except Exception:
+            logger.debug("inbound WAL busy ingress failed", exc_info=True)
+
         # --- Authorization gate (#17775) ---
         # The cold path (_handle_message) checks _is_user_authorized before
         # creating a session.  The busy path must enforce the same check;
@@ -10600,6 +11169,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             and running_agent is not _AGENT_PENDING_SENTINEL
             and getattr(running_agent, "_supports_active_turn_redirect", False) is True
             and hasattr(running_agent, "redirect")
+            # DEC11_REDIRECT_STALE_GUARD: у затянувшегося хода redirect не
+            # применится (нужна следующая итерация) — уводим в durable FIFO.
+            and self._turn_fresh_for_redirect(_busy_state)
         ):
             try:
                 redirected = bool(running_agent.redirect((event.text or "").strip()))
@@ -10818,7 +11390,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 metadata=thread_meta,
             )
         except Exception as e:
-            logger.debug("Failed to send busy-ack: %s", e)
+            # HANDOFF_PATCH_NOV24_BUSY_ACK_FAILURE_VISIBLE: a failed ack send
+            # used to be logged at DEBUG, so a whole burst of /q asks could
+            # vanish with zero trace in the log (nov22: 18 messages, no ack,
+            # no evidence). WARNING keeps it visible at the default level.
+            logger.warning("Failed to send busy-ack: %s", e)
 
         return True
 
@@ -13391,6 +13967,36 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         
         if connected_count > 0:
             logger.info("Gateway running with %s platform(s)", connected_count)
+
+        # HANDOFF_PATCH_OCT28_BOOT_QUEUE_DRAIN: a durable /q backlog used to
+        # survive a gateway restart untouched — the retained events were only
+        # re-read on the next inbound message, so a parked queue could sit for
+        # hours with unserved items (observed 2026-10-28: 5 tasks, 9.7h, oldest
+        # 16:52). Kick the resident queue head once the adapters are live so a
+        # restart drains instead of parking. Bounded: one wake per session, the
+        # existing self-wake cap still governs repeats, and any failure is
+        # logged without blocking startup.
+        try:
+            _boot_drained = 0
+            for _sk, _ad in list(self.adapters.items()):
+                _slot = getattr(_ad, "_pending_messages", None)
+                if not isinstance(_slot, dict):
+                    continue
+                for _session_key, _ev in list(_slot.items()):
+                    _md = getattr(_ev, "metadata", None) or {}
+                    if not _md.get("queue_id"):
+                        continue
+                    self._schedule_queued_retry(_session_key, _ad)
+                    _boot_drained += 1
+            if _boot_drained:
+                logger.info(
+                    "Boot queue drain: woke %d retained /q session(s)", _boot_drained
+                )
+        except Exception:
+            logger.warning(
+                "Boot queue drain failed (non-fatal)", exc_info=True
+            )
+
         
         # Build initial channel directory for send_message name resolution
         try:
@@ -14834,6 +15440,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             self._shutdown_watchdog_done = _watchdog_done
             _stop_started_at_box: dict[str, float] = {}
 
+            # HANDOFF_PATCH_DEC20_CRON_DRAIN_WATCHDOG_LEASH: leash считается по
+            # ФАКТИЧЕСКОМУ бюджету дренажа, а не только по restart_drain_timeout.
+            # 18.12 07:07: drain ждал cron-бюджет (cron_drain_timeout=540с,
+            # 209 in-flight), но leash был 30+60=90с -> shutdown-watchdog
+            # форсировал os._exit(1) -> systemd status=1/FAILURE и 206 задач
+            # прерваны. Теперь leash = max(drain, cron_drain_cfg) + grace.
+            def _watchdog_leash_drain() -> float:
+                try:
+                    _cron_cfg = float(
+                        getattr(self, "_cron_drain_timeout", 0.0) or 0.0
+                    )
+                except (TypeError, ValueError):
+                    _cron_cfg = 0.0
+                return max(float(self._restart_drain_timeout or 0.0), _cron_cfg)
+
             def _shutdown_watchdog_snapshot() -> dict:
                 started = _stop_started_at_box.get("t")
                 return {
@@ -14854,7 +15475,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             if not os.environ.get("PYTEST_CURRENT_TEST"):
                 arm_shutdown_watchdog(
-                    resolve_shutdown_watchdog_delay(self._restart_drain_timeout),
+                    resolve_shutdown_watchdog_delay(_watchdog_leash_drain()),
                     done_event=_watchdog_done,
                     snapshot_fn=_shutdown_watchdog_snapshot,
                     exit_code=1,
@@ -14930,7 +15551,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             _cron_timeout = resolve_cron_drain_budget(
                 timeout,
                 _cron_drain_cfg,
-                watchdog_delay=resolve_shutdown_watchdog_delay(timeout),
+                # HANDOFF_PATCH_DEC20_CRON_DRAIN_WATCHDOG_LEASH: ceiling тоже
+                # по фактическому leash (см. _watchdog_leash_drain) — иначе
+                # cron-бюджет обрезался до 80с и дренаж "timed out" при
+                # 27-209 задачах в полёте.
+                watchdog_delay=resolve_shutdown_watchdog_delay(
+                    max(timeout, float(_cron_drain_cfg or 0.0))
+                ),
                 elapsed=_phase_elapsed(),
             )
             if _cron_at_start and _cron_timeout > timeout:
@@ -16598,6 +17225,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 timestamp=event.timestamp,
             )
             self._enqueue_fifo(quick_key, queued_event, adapter)
+            _qid_persisted = (getattr(queued_event, "metadata", None) or {}).get(
+                "queue_id"
+            )
+        else:
+            _qid_persisted = None
+        # DEC09_QUEUE_ACK_WITHOUT_SPOOL: never claim "Queued" unless the item
+        # really reached the durable spool. Before this guard the handler
+        # returned the success readout even when `adapter` was None (nothing
+        # enqueued) or the spool write raised — the exact silent task loss the
+        # operator reported on dec09. Fail loudly instead; the user can resend.
+        if not _qid_persisted:
+            logger.error(
+                "DEC09_QUEUE_ACK_WITHOUT_SPOOL: /queue for %s was NOT persisted "
+                "(adapter_present=%s) — answering with a failure, not an ack.",
+                quick_key,
+                bool(adapter),
+            )
+            return (
+                "⚠️ Задача НЕ встала в очередь — запись не сохранилась. "
+                "Пришли её ещё раз."
+            )
         # The durable spool is the source of truth for the count. Live FIFO
         # slots/overflow are projections of the same items and must not be
         # added again (after restore that used to inflate 2 items to 10).
@@ -16702,6 +17350,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         7. Return response
         """
         source = event.source
+
+        # INBOUND_WAL_DEC10: write-ahead до любой обработки. Полный текст на
+        # диск с fsync — если ход убьют по idle-timeout или gateway упадёт,
+        # сообщение восстановимо целиком, а не превью [:80] из лога.
+        try:
+            from gateway.inbound_wal import record_ingress
+            event._inbound_wal_id = record_ingress(event, source)
+        except Exception:
+            logger.debug("inbound WAL ingress failed", exc_info=True)
 
         # 🔴 Cross-session leak guard. This handler runs inside a per-message
         # asyncio task created via create_task(), which snapshots the spawning
@@ -17338,7 +17995,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         event,
                         merge_text=True,
                     )
-                return None
+                # HANDOFF_PATCH_DEC04_PENDING_START_ACK: слот захвачен, но ход
+                # ещё не стартовал (initializing). Молчаливый return None
+                # оставлял пользователя без подтверждения — он видел только
+                # прогресс-бар «Working — N min — initializing» (04.12 07:47 UTC).
+                return self._pending_start_ack(_quick_key, event)
             if self._draining:
                 queue_during_drain = self._queue_during_drain_enabled(
                     effective_busy_input_mode
@@ -17970,6 +18631,32 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return await self._handle_voice_command(event)
 
         if self._draining:
+            # DEC23_DRAIN_QUEUES_NOT_REJECTS: холодная ветка (_handle_message)
+            # раньше отвечала голым отказом «is not accepting new work right
+            # now» — в отличие от busy-веток (10899, 17945) с durable-спулом.
+            # Ровно на этих окнах рестарта (dec19-dec23) входящие терялись:
+            # адаптер и гейтвей умирали, текст задачи никуда не записывался.
+            # Теперь во время drain сообщение всегда пишется в durable-спул
+            # (переживает рестарт, boot-drain отдаст его первым ходом), а
+            # пользователь получает «Queued for the next turn», а не отказ.
+            _drain_adapter = self._adapter_for_source(source)
+            _drain_event = event
+            try:
+                if _drain_adapter is not None:
+                    self._queue_or_replace_pending_event(_quick_key, _drain_event)
+                    _drain_depth = self._durable_queue_depth(
+                        _quick_key, adapter=_drain_adapter
+                    )
+                    return (
+                        f"⏳ Gateway {self._status_action_gerund()} — queued for the "
+                        f"next turn after it comes back. ({_drain_depth} still to answer)"
+                    )
+            except Exception:
+                logger.warning(
+                    "DEC23_DRAIN_QUEUES_NOT_REJECTS: durable enqueue failed for %s",
+                    _quick_key,
+                    exc_info=True,
+                )
             return f"⏳ Gateway is {self._status_action_gerund()} and is not accepting new work right now."
 
         # User-defined quick commands (bypass agent loop, no LLM call)
@@ -18657,7 +19344,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # is referencing. History can contain the same or similar text
             # multiple times, and without an explicit pointer the agent has to
             # guess (or answer for both subjects). Token overhead is minimal.
-            reply_snippet = event.reply_to_text[:500]
+            # OCT15_FULL_REPLY_QUOTE: the stored quote is bounded at 16000
+            # chars (see quoted_message_text above), but this injection used to
+            # cut it at 500 — so the actionable tail of a long user message
+            # (e.g. a task list, a contract clause) never reached the agent,
+            # which then answered the wrong question. Inject the full stored
+            # quote (same 16000 ceiling as the durable copy) so the agent always
+            # reads the whole referenced task.
+            reply_snippet = event.reply_to_text[:16000]
             if getattr(event, "reply_to_is_own_message", False):
                 message_text = (
                     f'[Replying to your previous message: "{reply_snippet}"]\n\n'
@@ -19078,11 +19772,46 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 pass
         return source
 
+    async def _is_duplicate_inbound(self, event, session_entry) -> bool:
+        """DEC10_INBOUND_DEDUP: True when this platform message id is already
+        persisted as a user row in this session's transcript.
+
+        Telegram re-delivers its last un-ACKed update after every gateway
+        restart (the offset was never confirmed). Treating that replay as a
+        fresh task started a second turn, and the answer to the queued task
+        quoted the replayed complaint instead of the task message (dec10,
+        third report). Internal wakes and split-tail resumes are legitimate
+        continuations of an existing row — never duplicates.
+        """
+        mid = getattr(event, "message_id", None)
+        if not mid:
+            return False
+        import os as _os
+        if _os.environ.get("HERMES_INBOUND_DEDUP", "1") == "0":
+            return False
+        if getattr(event, "internal", False):
+            return False
+        if (getattr(event, "metadata", None) or {}).get("split_tail_resume"):
+            return False
+        try:
+            _res = await self.async_session_store.has_platform_message_id(
+                session_entry.session_id, str(mid)
+            )
+        except Exception:
+            return False
+        # Strict identity: a mocked store (tests) returns a truthy MagicMock,
+        # and treating that as "already processed" silently killed real turns.
+        return _res is True
+
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
         _msg_start_time = time.time()
         _platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
-        _msg_preview = (event.text or "")[:80].replace("\n", " ")
+        # HANDOFF_PATCH_DEC14_WAL_EARLIEST: превью в логе — только аварийный
+        # fallback для q-lost-inbound-guard. 80 символов давали обрывок на
+        # середине слова; 400 хватает, чтобы восстановить смысл, если WAL
+        # почему-то не записался.
+        _msg_preview = (event.text or "")[:400].replace("\n", " ")
         _reply_id = getattr(event, "reply_to_message_id", None)
         _reply_txt = (getattr(event, "reply_to_text", None) or "")[:80].replace("\n", " ")
         logger.info(
@@ -19216,6 +19945,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     await asyncio.to_thread(self._record_telegram_topic_binding, source, session_entry)
                 except Exception:
                     logger.debug("Failed to record Telegram topic binding", exc_info=True)
+        # DEC10_INBOUND_DEDUP: Telegram re-delivers its last un-ACKed update
+        # after every gateway restart. Each replay used to start a full new
+        # turn, so the answer to a queued task quoted the replayed complaint
+        # instead of the task message (dec10, third report). Drop an inbound
+        # whose platform message id is already in the transcript; genuine
+        # continuations (internal wakes, split-tail resume) are exempt.
+        if await self._is_duplicate_inbound(event, session_entry):
+            return
         # Capture and immediately consume was_auto_reset so it does not
         # re-fire on subsequent messages — preventing the cleanup from
         # wiping model/reasoning overrides set between turns (Closes #48031).
@@ -20455,6 +21192,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # session_entry.session_id while the old run is still unwinding.
             _run_start_session_id = session_entry.session_id
             _turn_started_monotonic = time.monotonic()
+            # DEC23_QUEUED_ITEM_ITERATION_CAP: a durable /q item delivered
+            # through the MAIN dispatcher (boot drain, enqueue-wake, post-turn
+            # restore) must get the same ceiling as the in-band recursive
+            # follow-up. Live dec23 18:57: the head item burned 60/60
+            # iterations because only the recursive path passed the override.
+            _dispatch_qid = (getattr(event, "metadata", None) or {}).get("queue_id")
+            _dispatch_override = (
+                _queued_item_max_iterations(_current_max_iterations())
+                if _dispatch_qid
+                else None
+            )
+            if _dispatch_override:
+                logger.info(
+                    "DEC23_QUEUED_ITEM_DISPATCH_OVERRIDE queue_id=%s "
+                    "max_iterations=%s",
+                    _dispatch_qid, _dispatch_override,
+                )
             agent_result = await self._run_agent(
                 message=message_text,
                 context_prompt=context_prompt,
@@ -20477,8 +21231,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 persist_user_timestamp=persist_user_timestamp,
                 persist_user_display_kind=persist_user_display_kind,
                 message_type=event.message_type,
+                max_iterations_override=_dispatch_override,
             )
             _turn_seconds = time.monotonic() - _turn_started_monotonic
+
+            # INBOUND_WAL_DEC10: ход дошёл до конца — сообщение в транскрипте,
+            # сторожу больше не нужно считать его потерянным.
+            try:
+                from gateway.inbound_wal import record_served_for_event
+                record_served_for_event(event, source)  # DEC10_WAL_SERVED
+            except Exception:
+                logger.debug("inbound WAL served mark failed", exc_info=True)
 
             # Stop persistent typing indicator now that the agent is done.
             # Slack AI status is scoped to a thread/workspace, so preserve the
@@ -21079,7 +21842,36 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             session_entry.session_id, entry,
                             skip_db=agent_persisted,
                         )
-            
+
+            # OCT15_PMID_STAMP: when the agent persisted the transcript itself
+            # (agent_persisted=True -> skip_db=True on every write above), the
+            # gateway's own stamping path never runs and platform_message_id
+            # stayed NULL on the user row. has_platform_message_id() then never
+            # matched, so a re-injected or retried inbound turn was persisted as
+            # a brand-new task — the "#third lap" loop the user hit on 15.10.
+            # UPDATE the row the agent just wrote (never INSERT, so the #860
+            # duplicate-write guard is not reopened); idempotent, best-effort.
+            # Placed AFTER the write block so it also covers the
+            # `hidden_reasoning_incomplete` early path.
+            if agent_persisted and getattr(event, "message_id", None):
+                try:
+                    _stamped = await self.async_session_store.stamp_platform_message_id(
+                        session_entry.session_id,
+                        str(event.message_id),
+                        None,
+                    )
+                    logger.warning(
+                        "OCT15_PMID_STAMP: mid=%s sess=%s stamped=%s",
+                        event.message_id, session_entry.session_id, _stamped,
+                    )
+                except Exception:
+                    logger.warning("OCT15_PMID_STAMP: stamp failed", exc_info=True)
+            else:
+                logger.warning(
+                    "OCT15_PMID_STAMP: SKIPPED agent_persisted=%s mid=%s",
+                    agent_persisted, getattr(event, "message_id", None),
+                )
+
             # Token counts and model are now persisted by the agent directly.
             # Keep only last_prompt_tokens here for context-window tracking and
             # compression decisions.
@@ -22719,10 +23511,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # reply key must never leak into non-Telegram deliveries (Discord
             # threads carry thread_id too, and its adapter would receive a
             # meaningless telegram_* field). Only Telegram consumes it.
-            if (
-                metadata.get("thread_id") is not None
-                and getattr(queued_source, "platform", None) == Platform.TELEGRAM
-            ):
+            if getattr(queued_source, "platform", None) == Platform.TELEGRAM:
+                # BUNDLED_PATCH_DEC10_QUEUED_ANCHOR_DM: thread_id is None in
+                # ordinary DMs, so gating the Telegram reply key on thread_id
+                # dropped the anchor on every DM fallback/final send (first
+                # message of a task arrived unquoted). Platform is the real
+                # discriminator; non-Telegram adapters never see this key.
                 metadata["telegram_reply_to_message_id"] = str(anchor)
             metadata["queue_reply_anchor"] = str(anchor)
         return queued_source, metadata, anchor
@@ -22737,13 +23531,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         text_already_delivered: bool = False,
         deliver_media: bool = True,
         reply_to_message_id: Optional[str] = None,
+        user_reply_to: Optional[str] = None,
+        suppress_reply: bool = False,
     ) -> None:
         """Deliver a queued response using the normal text+attachment split."""
+        # DEC11_QUEUED_FIRST_SUPPRESS: the text delivered here belongs to the
+        # turn that has just COMPLETED (the outer event), while the durable
+        # queue anchor belongs to the FOLLOW-UP item that has not run yet.
+        # Quoting the follow-up makes the answer look like a reply to a task
+        # nobody answered (dec11: "Подтверждаю…" quoted the 8-task message).
+        # With suppress_reply the bubble goes out unquoted, which is honest;
+        # the follow-up will later quote itself with its own anchor.
+        _queued_metadata = dict(metadata or {})
+        if suppress_reply:
+            reply_to_message_id = ""
+            for _k in (
+                "telegram_reply_to_message_id",
+                "reply_to_message_id",
+                "message_id",
+            ):
+                _queued_metadata.pop(_k, None)
         # HANDOFF_PATCH_SEP12_QUEUE_DELAYED_REPLY: queued/delayed first responses
         # must retain the original Telegram task-message anchor. Prefer the
         # anchor persisted with THIS queue item: event_message_id can be a
         # stale/session-level fallback on mixed delayed/recovery paths.
-        _queued_metadata = metadata or {}
         # HANDOFF_PATCH_OCT03_FIRST_RESPONSE_ANCHOR: the first response is the
         # answer to the already-completed outer event, while the durable queue
         # anchor belongs to the follow-up turn that will run afterwards.  The
@@ -22754,13 +23565,29 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # caller supplied an event id. For queued turns, the persisted anchor
             # is authoritative and must win over any stale session-level id.
             if _queued_metadata.get("queue_id"):
+                # DEC11_CURRENT_ANCHOR_WINS + DEC11_USER_REPLY_WINS: явный
+                # reply пользователя (``user_reply_to``) сильнее всего: он сам
+                # указал адресата. Дальше — inbound этого хода, потом anchor
+                # очереди (он про следующую, ещё не выполненную задачу).
                 reply_to_message_id = (
-                    _queued_metadata.get("queue_reply_anchor")
+                    user_reply_to
                     or event_message_id
+                    or _queued_metadata.get("queue_reply_anchor")
                     or getattr(source, "message_id", None)
                 )
             else:
                 reply_to_message_id = None
+        try:  # TG_ANCHOR_AUDIT_DEC10
+            from gateway.tg_anchor_audit import audit_request
+            audit_request(
+                getattr(source, "chat_id", None), reply_to_message_id,
+                f"queued_first(queue_id={_queued_metadata.get('queue_id')!r},"
+                f"anchor={(_queued_metadata.get('queue_reply_anchor'))!r},"
+                f"event_mid={event_message_id!r},"
+                f"already={text_already_delivered})",
+            )
+        except Exception:
+            pass
         if not text_already_delivered:
             text_content = _strip_response_attachments_for_direct_send(response, adapter)
             if text_content:
@@ -22769,13 +23596,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         source.chat_id,
                         text_content,
                         reply_to=reply_to_message_id,
-                        metadata=metadata,
+                        metadata=_queued_metadata,
                     )
                 else:
                     await adapter.send(
                         source.chat_id,
                         text_content,
-                        metadata=metadata,
+                        metadata=_queued_metadata,
                     )
 
         # Failed turns still deliver their (normalized failure) text above,
@@ -25556,12 +26383,33 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             parent_session_id = str(evt.get("parent_session_id") or "").strip()
             if parent_session_id:
                 metadata["gateway_session_id"] = parent_session_id
+            # DEC15_SYNTH_NOTICE_NO_STALE_ANCHOR: a synthetic notice (async
+            # delegation result, background-process completion, watch event)
+            # is NOT a reply to whatever user message happens to be the
+            # session origin.  ``evt["message_id"]`` is that origin id, so the
+            # answer to the notice used to quote an unrelated older question
+            # (dec15 07:53: reply to a delegation result quoted msg 203296,
+            # sent 16 min earlier and already answered).  When the event id is
+            # just the inherited origin id, drop it from BOTH the event and the
+            # source: the answer then goes out unquoted instead of quoting a
+            # message it does not answer.  An event that carries a genuinely
+            # distinct triggering id keeps it.
+            _notice_mid = str(evt.get("message_id") or "").strip() or None
+            if _notice_mid and str(getattr(source, "message_id", "") or "") == _notice_mid:
+                _notice_mid = None
+                try:
+                    source = dataclasses.replace(source, message_id=None)
+                except Exception:
+                    logger.debug(
+                        "DEC15_SYNTH_NOTICE_NO_STALE_ANCHOR: source replace failed",
+                        exc_info=True,
+                    )
             synth_event = MessageEvent(
                 text=synth_text,
                 message_type=MessageType.TEXT,
                 source=source,
                 internal=True,
-                message_id=str(evt.get("message_id") or "").strip() or None,
+                message_id=_notice_mid,
                 metadata=metadata,
             )
             logger.info(
@@ -26464,7 +27312,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         logger.debug("Process watcher ended: %s", session_id)
 
-    _MAX_INTERRUPT_DEPTH = 3  # Cap recursive interrupt handling (#816)
+    _MAX_INTERRUPT_DEPTH = 12  # Cap recursive interrupt handling (#816)
 
     # Config keys whose values MUST invalidate the gateway's cached agent
     # when they change.  The agent bakes these into its compressor / context
@@ -28481,6 +29329,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         persist_user_timestamp: Optional[float] = None,
         persist_user_display_kind: Optional[str] = None,
         message_type: Optional[str] = None,
+        max_iterations_override: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Profile-scoping wrapper around the agent run.
 
@@ -28501,6 +29350,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 persist_user_timestamp=persist_user_timestamp,
                 persist_user_display_kind=persist_user_display_kind,
                 message_type=message_type,
+                max_iterations_override=max_iterations_override,
             )
 
         profile_home = self._resolve_profile_home_for_source(source)
@@ -28514,6 +29364,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 persist_user_timestamp=persist_user_timestamp,
                 persist_user_display_kind=persist_user_display_kind,
                 message_type=message_type,
+                max_iterations_override=max_iterations_override,
             )
 
     def _profile_name_for_source(self, source: SessionSource) -> Optional[str]:
@@ -28657,6 +29508,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         persist_user_timestamp: Optional[float] = None,
         persist_user_display_kind: Optional[str] = None,
         message_type: Optional[str] = None,
+        max_iterations_override: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Run the agent with the given message and context.
@@ -28961,6 +29813,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             session_key=session_key,
             run_generation=run_generation,
             _interrupt_depth=_interrupt_depth,
+            max_iterations_override=max_iterations_override,
             event_message_id=event_message_id,
             moa_config=moa_config,
             persist_user_message=persist_user_message,
@@ -29902,6 +30755,50 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # order, and (b) causes any mid-chain /queue to correctly
                 # route to overflow rather than jumping the queue.
                 pending_event = self._promote_queued_event(session_key, adapter, pending_event)
+                # DEC11_QUEUE_SPOOL_AFTER_TURN: the live FIFO slot/overflow is
+                # only a projection; the durable spool is the truth. When a turn
+                # dies under an invalidated run generation (stale-holder lease
+                # break, #64934) the projection is dropped while the spool entry
+                # survives — and nothing but a gateway restart ever re-read it,
+                # so /q tasks sat "enqueued" forever (live dec11: 4 items from
+                # 08:10–08:29 never started). Rebuild this session's head from
+                # the spool before declaring the turn chain finished.
+                # enqueue() dedupes by id and restore skips served/_started
+                # items, so a live projection is never duplicated.
+                if (
+                    pending_event is None
+                    and adapter is not None
+                    and session_key
+                    and self._queue_depth(session_key, adapter=adapter) == 0
+                ):
+                    try:
+                        from gateway.queued_prompt_spool import (
+                            reconcile_delivered,
+                            restore_session_into_runner,
+                        )
+                        # DEC12_QUEUE_RECONCILE_AFTER_TURN: settle items whose
+                        # answer is already in the transcript BEFORE rebuilding
+                        # the head. Without this sweep an answered item stayed
+                        # pending until someone asked for the queue depth, so the
+                        # next turn re-delivered it: the same answer went out 4×
+                        # (12:44, 12:51, 13:21, 13:37) and each copy quoted a
+                        # neighbouring task's message.
+                        try:
+                            reconcile_delivered(session_key, force=True)
+                        except Exception:
+                            logger.debug(
+                                "DEC12_QUEUE_RECONCILE_AFTER_TURN failed",
+                                exc_info=True,
+                            )
+                        if restore_session_into_runner(self, session_key):
+                            pending_event = _dequeue_pending_event(adapter, session_key)
+                            pending_event = self._promote_queued_event(
+                                session_key, adapter, pending_event
+                            )
+                    except Exception:
+                        logger.exception(
+                            "DEC11_QUEUE_SPOOL_AFTER_TURN failed for %s", session_key
+                        )
                 if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
                     interrupt_message = result.get("interrupt_message")
                     if _is_control_interrupt_message(interrupt_message):
@@ -30115,11 +31012,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 source=source,
                                 event_message_id=event_message_id,
                             )
-                            # HANDOFF_PATCH_OCT03_FIRST_RESPONSE_ANCHOR: the first
-                            # response answers the outer event that just
-                            # completed, so it must quote its message — not the
-                            # durable queue anchor, which belongs to the newer
-                            # follow-up turn that still has to run.
+                            # HANDOFF_PATCH_DEC10_QUEUED_ANCHOR_FIX: the first
+                            # response belongs to THIS queued item, so quote the
+                            # item's persisted anchor.  Passing the outer
+                            # ``event_message_id`` here shipped a neighbouring
+                            # task's message id as reply_to and the answer
+                            # quoted an unrelated message (dec10 user report).
                             await self._deliver_queued_first_response(
                                 first_response,
                                 source=_queued_delivery_source,
@@ -30128,7 +31026,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 event_message_id=_queued_delivery_anchor,
                                 text_already_delivered=_already_streamed,
                                 deliver_media=not _delivery_result.get("failed"),
-                                reply_to_message_id=event_message_id,
+                                # HANDOFF_PATCH_DEC16_QUEUED_ITEM_ANCHOR: ответ
+                                # принадлежит ЭЛЕМЕНТУ очереди, поэтому цитируем
+                                # его persisted anchor, а не event_message_id
+                                # (session-level id к моменту флаша уже указывает
+                                # на более новое входящее — dec16 67-минутный
+                                # хвост FIFO). Нет anchor'а — шлём без цитаты.
+                                reply_to_message_id=_queued_item_reply_anchor(
+                                    _queued_delivery_anchor,
+                                    # DEC11_USER_REPLY_WINS: явный reply
+                                    # пользователя сильнее anchor'а очереди.
+                                    # DEC13_NO_SELF_QUOTE: но не если он
+                                    # ответил на наше же сообщение.
+                                    _queued_user_reply_to(pending_event, source),
+                                ),
+                                # DEC11_CURRENT_ANCHOR_WINS: anchor текущего
+                                # inbound'а (B) важнее queue_reply_anchor (A):
+                                # ответ адресован именно B. Anchor очереди —
+                                # только fallback, когда текущего нет.
+                                suppress_reply=False,
                             )
                         except Exception as e:
                             logger.warning("Failed to send first response before queued message: %s", e)
@@ -30206,8 +31122,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     # the transient event and can be stale on legacy/restored
                     # queue records.
                     _queued_item_metadata = getattr(pending_event, "metadata", None) or {}
+                    # HANDOFF_PATCH_DEC13_TASK_ANCHOR_FIRST: первый бабл хода
+                    # из /q цитирует САМО сообщение-задачу, а не чужой reply-
+                    # контекст (дефект 18:45:54: задача 193092, цитата 182147 →
+                    # Telegram молча дропал reply_to и бабл шёл без цитаты).
                     next_message_id = (
                         _queued_item_metadata.get("queue_reply_anchor")
+                        or getattr(pending_event, "reply_to_message_id", None)
                         or self._reply_anchor_for_event(pending_event)
                     )
                     # Queued turns share a session with the outer turn, but
@@ -30289,6 +31210,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         event_message_id=next_message_id,
                         channel_prompt=next_channel_prompt,
                         message_type=next_message_type,
+                        # DEC23_QUEUED_ITEM_ITERATION_CAP: a queued item gets a
+                        # bounded budget instead of the full interactive one.
+                        max_iterations_override=_queued_item_max_iterations(
+                            _current_max_iterations()
+                        ),
                     )
                 except BaseException:
                     # The durable item is deliberately not acked until the
@@ -30310,13 +31236,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         # completed; classify it before the success gate.
                         from gateway.queued_prompt_spool import (
                             ack,
+                            clear_started,
                             mark_served,
+                            queued_turn_capped,
+                            queued_turn_pending_reason,
                             queued_turn_served,
                             queued_turn_should_retry,
                             queued_turn_succeeded,
                         )
                         if queued_turn_should_retry(followup_result):
                             await self._requeue_provider_failed_event(
+                                next_session_key,
+                                self._adapter_for_source(next_source),
+                                pending_event,
+                            )
+                        elif queued_turn_capped(followup_result):
+                            # DEC23_CAP_CONTINUATION: the cap ended the turn
+                            # mid-work; the user saw a limit notice, not the
+                            # answer.  Stay pending, re-wake at FIFO head.
+                            await self._requeue_capped_event(
                                 next_session_key,
                                 self._adapter_for_source(next_source),
                                 pending_event,
@@ -30333,11 +31271,35 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 ),
                                 session_id=str(session_key or ""),
                             )
+                        # HANDOFF_PATCH_NOV21_PENDING_REASON: name the gate that
+                        # keeps the item pending instead of logging an opaque
+                        # warning (240 live occurrences, triage by code read).
                         else:
                             logger.warning(
-                                "Queued turn %s produced no ackable result; keeping pending",
+                                "Queued turn %s produced no ackable result; keeping pending"
+                                " [gate=%s completed=%r partial=%r interrupted=%r"
+                                " exit=%r text_len=%d]",
                                 queue_id,
+                                queued_turn_pending_reason(followup_result),
+                                followup_result.get("completed"),
+                                followup_result.get("partial"),
+                                followup_result.get("interrupted"),
+                                followup_result.get("turn_exit_reason"),
+                                len(str(followup_result.get("final_response") or "")),
                             )
+                            # DEC13_QUEUE_RETRY_RESET: элемент остаётся жив
+                            # (fail-closed), но «начатой» больше не считается —
+                            # панель /q покажет «ожидает» и попытку.
+                            try:
+                                clear_started(
+                                    queue_id,
+                                    reason=queued_turn_pending_reason(followup_result),
+                                )
+                            except Exception:
+                                logger.debug(
+                                    "queue started-reset failed on no-ackable turn",
+                                    exc_info=True,
+                                )
                 return _preserve_queued_followup_history_offset(result, followup_result)
         finally:
             # Stop progress sender, interrupt monitor, and notification task

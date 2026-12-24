@@ -117,6 +117,73 @@ def _drop_verification_continuation_scaffolding(messages) -> None:
     ]
 
 
+# HANDOFF_PATCH_NOV16_CLASSIFY_EXIT
+_UNCLASSIFIED_EXIT_VALUES = frozenset({"", "unknown", "none", "null"})
+# Delivered answer under an exit the loop never labelled.  Deliberately NOT the
+# ``text_response(`` prefix: see classify_unclassified_exit.
+DELIVERED_UNCLASSIFIED_EXIT = "delivered_unclassified_exit"
+
+
+def classify_unclassified_exit(
+    turn_exit_reason, final_response, failed, interrupted
+) -> str:
+    """Give an unmarked loop exit an evidence-based reason (nov16).
+
+    ``run_conversation``'s main loop can end on its WHILE CONDITION -- the
+    iteration cap or the iteration budget -- without any ``break`` running, and
+    ``finalize_turn``'s budget branches above only fire when no answer exists
+    yet (``final_response is None``) or a verification candidate is pending.  A
+    turn that had ALREADY composed its answer therefore fell through with the
+    loop's initial ``"unknown"``.
+
+    That was not cosmetic: ``completed`` below is False for an unclassified
+    reason once ``api_call_count`` reaches the cap, so a delivered answer looked
+    like a turn that produced nothing -- and the /q ledger pinned the item as
+    undelivered (10 of 105 live items, 171 gateway warnings).
+
+    Classification uses only evidence already present and never invents
+    delivery: a failure or an interrupt keeps its own class, and an empty
+    answer is never promoted to a text response.
+    """
+    reason = "" if turn_exit_reason is None else str(turn_exit_reason)
+    if reason.strip().lower() not in _UNCLASSIFIED_EXIT_VALUES:
+        return reason
+    has_text = final_response is not None and bool(str(final_response).strip())
+    if failed:
+        return "unclassified_failure"
+    if interrupted:
+        return "unclassified_interrupt"
+    if has_text:
+        # NOT ``text_response(...)``: that prefix makes the /q ledger ACK and
+        # DELETE the entry, but this class is inferred from local evidence, not
+        # a provider signal.  Keep the audit trail (mark_served) instead.
+        return DELIVERED_UNCLASSIFIED_EXIT
+    return "unclassified_no_response"
+
+
+def turn_completed(
+    final_response, failed, api_call_count, max_iterations, turn_exit_reason
+) -> bool:
+    """Single source of truth for "did this turn complete and deliver?".
+
+    Extracted so the /q ledger's inputs are testable without stubbing a whole
+    agent.  ``delivered_unclassified_exit`` counts as complete for the same
+    reason a canonical ``text_response(...)`` does: the answer exists, nothing
+    failed and nothing interrupted -- the only gap was the missing label.
+    """
+    normal_text_response = str(turn_exit_reason).startswith("text_response(")
+    delivered_unclassified = str(turn_exit_reason) == DELIVERED_UNCLASSIFIED_EXIT
+    return bool(
+        final_response is not None
+        and not failed
+        and (
+            api_call_count < max_iterations
+            or normal_text_response
+            or delivered_unclassified
+        )
+    )
+
+
 def finalize_turn(
     agent,
     *,
@@ -145,6 +212,11 @@ def finalize_turn(
     budget_exhausted = (
         api_call_count >= agent.max_iterations
         or agent.iteration_budget.remaining <= 0
+        # DEC23_WALL_CLOCK_DEADLINE: a turn that crossed its deadline is a
+        # budget-exhausted turn even when the iteration counter still has
+        # room — otherwise the summary branch is skipped and the turn exits
+        # as an unclassified result the queue ledger cannot settle.
+        or agent.iteration_budget.wall_clock_exceeded
     )
     budget_fallback_eligible = (
         budget_exhausted
@@ -222,15 +294,22 @@ def finalize_turn(
                 _kanban_task, api_call_count, agent.max_iterations, logger,
             )
 
+    # HANDOFF_PATCH_NOV16_CLASSIFY_EXIT: no exit path may stay unclassified.
+    # The main loop can end on its condition, and the budget branches above only
+    # cover the no-answer cases -- so a composed answer fell through as
+    # "unknown", which made ``completed`` False below and pinned the /q item as
+    # undelivered.  Classify BEFORE ``completed`` is derived from the reason.
+    _turn_exit_reason = classify_unclassified_exit(
+        _turn_exit_reason, final_response, failed, interrupted
+    )
+
     # Determine if conversation completed successfully
     normal_text_response = str(_turn_exit_reason).startswith("text_response(")
-    completed = (
-        final_response is not None
-        and not failed
-        and (
-            api_call_count < agent.max_iterations
-            or normal_text_response
-        )
+    # nov16: ``turn_completed`` owns the verdict (and the delivered-unclassified
+    # arm that keeps a real answer from being read as "nothing produced").
+    completed = turn_completed(
+        final_response, failed, api_call_count, agent.max_iterations,
+        _turn_exit_reason,
     )
 
     # Preflight can seed the display count before the provider receives the
@@ -712,6 +791,7 @@ def finalize_turn(
         # model + base_url instead of the pool placeholder.
         "pool_model": getattr(agent, "_pool_model", "") or "",
         "pool_base_url": getattr(agent, "_pool_base_url", "") or "",
+        "pool_key_id": getattr(agent, "_pool_key_id", "") or "",
         "_primary_runtime_base_url": agent._primary_runtime.get("base_url") if getattr(agent, "_primary_runtime", None) else None,
         "input_tokens": agent.session_input_tokens,
         "output_tokens": agent.session_output_tokens,

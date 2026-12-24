@@ -87,6 +87,11 @@ class TurnContext:
     process_task_id: str = ""
     process_baseline: frozenset[str] = field(default_factory=frozenset)
     _interrupt_depth: int = 0
+    # DEC23_QUEUED_ITEM_ITERATION_CAP: per-turn iteration ceiling override.
+    # 0/None = use the session default (_current_max_iterations()).  Set by the
+    # queued (/q) follow-up path so one item cannot consume the whole
+    # interactive budget.
+    max_iterations_override: Optional[int] = None
     event_message_id: Optional[str] = None
     moa_config: Optional[dict] = None
     persist_user_message: Optional[Any] = None

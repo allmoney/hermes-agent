@@ -27,12 +27,25 @@ class IterationBudget:
 
     ``execute_code`` (programmatic tool calling) iterations are refunded via
     :meth:`refund` so they don't eat into the budget.
+
+    DEC23_WALL_CLOCK_DEADLINE: the iteration counter alone did not bound a
+    turn in TIME.  Measured live 2026-12-23: one Telegram session ran
+    200 iterations in 121-127 minutes (avg 22-38 s per API call on a loaded
+    pool), and every queued /q item behind it waited 1-2 hours.  A turn now
+    also carries an absolute ``deadline`` (``time.monotonic()`` basis) that
+    the loop checks alongside the counter: reaching it stops the turn the
+    same way an exhausted budget does, so the finalizer still produces a
+    summary answer and ``max_iterations_reached(...)`` keeps classifying the
+    exit for the durable queue ledger.
     """
 
-    def __init__(self, max_total: int):
+    def __init__(self, max_total: int, deadline: "float | None" = None):
         self.max_total = max_total
         self._used = 0
         self._lock = threading.Lock()
+        # DEC23_WALL_CLOCK_DEADLINE: monotonic absolute deadline (seconds).
+        # None = no wall-clock bound (legacy behaviour for subagents/tests).
+        self.deadline = deadline
 
     def consume(self) -> bool:
         """Try to consume one iteration.  Returns True if allowed."""
@@ -57,6 +70,14 @@ class IterationBudget:
     def remaining(self) -> int:
         with self._lock:
             return max(0, self.max_total - self._used)
+
+    @property
+    def wall_clock_exceeded(self) -> bool:
+        """DEC23_WALL_CLOCK_DEADLINE: True once the turn's deadline passed."""
+        if self.deadline is None:
+            return False
+        import time as _time
+        return _time.monotonic() >= self.deadline
 
 
 __all__ = ["IterationBudget"]
