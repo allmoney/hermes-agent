@@ -9299,6 +9299,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     or (str(_reply_anchor) if _reply_anchor is not None else None)
                 ),
             )
+            if getattr(queued_event, "metadata", None) is None:
+                queued_event.metadata = {}
             queued_event.metadata["queue_id"] = _qid
             if _reply_anchor is not None:
                 queued_event.metadata["queue_reply_anchor"] = str(_reply_anchor)
@@ -10836,6 +10838,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     def _queue_or_replace_pending_event(self, session_key: str, event: MessageEvent) -> None:
         adapter = self._adapter_for_source(event.source)
         if not adapter:
+            # DEC24_DRAIN_NO_ADAPTER_SPOOL: a missing adapter used to return
+            # here, so a drain-time message was either rejected or acknowledged
+            # as queued while nothing was written. _enqueue_fifo persists first
+            # and tolerates adapter=None.
+            logger.warning(
+                "DEC24_DRAIN_NO_ADAPTER_SPOOL: durable-only queue for %s",
+                session_key,
+            )
+            self._enqueue_fifo(session_key, event, None)
             return
         # #28503 — Previously this called ``merge_pending_message_event``
         # with the default ``merge_text=False``, which silently OVERWROTE
@@ -18631,31 +18642,29 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return await self._handle_voice_command(event)
 
         if self._draining:
-            # DEC23_DRAIN_QUEUES_NOT_REJECTS: холодная ветка (_handle_message)
-            # раньше отвечала голым отказом «is not accepting new work right
-            # now» — в отличие от busy-веток (10899, 17945) с durable-спулом.
-            # Ровно на этих окнах рестарта (dec19-dec23) входящие терялись:
-            # адаптер и гейтвей умирали, текст задачи никуда не записывался.
-            # Теперь во время drain сообщение всегда пишется в durable-спул
-            # (переживает рестарт, boot-drain отдаст его первым ходом), а
-            # пользователь получает «Queued for the next turn», а не отказ.
+            # DEC24_DRAIN_NO_ADAPTER_SPOOL: the previous block queued only when
+            # an adapter existed, then fell through to «is not accepting new
+            # work». During restart the adapter is often already gone — that
+            # is exactly when the text must hit the durable spool.
             _drain_adapter = self._adapter_for_source(source)
-            _drain_event = event
             try:
-                if _drain_adapter is not None:
-                    self._queue_or_replace_pending_event(_quick_key, _drain_event)
+                self._enqueue_fifo(_quick_key, event, _drain_adapter)
+            except Exception:
+                logger.warning(
+                    "DEC24_DRAIN_NO_ADAPTER_SPOOL: durable enqueue failed for %s",
+                    _quick_key,
+                    exc_info=True,
+                )
+            if (getattr(event, "metadata", None) or {}).get("queue_id"):
+                try:
                     _drain_depth = self._durable_queue_depth(
                         _quick_key, adapter=_drain_adapter
                     )
-                    return (
-                        f"⏳ Gateway {self._status_action_gerund()} — queued for the "
-                        f"next turn after it comes back. ({_drain_depth} still to answer)"
-                    )
-            except Exception:
-                logger.warning(
-                    "DEC23_DRAIN_QUEUES_NOT_REJECTS: durable enqueue failed for %s",
-                    _quick_key,
-                    exc_info=True,
+                except Exception:
+                    _drain_depth = 1
+                return (
+                    f"⏳ Gateway {self._status_action_gerund()} — queued for the "
+                    f"next turn after it comes back. ({_drain_depth} still to answer)"
                 )
             return f"⏳ Gateway is {self._status_action_gerund()} and is not accepting new work right now."
 
@@ -21198,6 +21207,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # follow-up. Live dec23 18:57: the head item burned 60/60
             # iterations because only the recursive path passed the override.
             _dispatch_qid = (getattr(event, "metadata", None) or {}).get("queue_id")
+            if _dispatch_qid:
+                # DEC25_DISPATCH_MARK: «начата» ставится здесь — в момент, когда
+                # ход действительно берёт элемент, а не при рестарте.
+                try:
+                    from gateway.queued_prompt_spool import mark_dispatched
+                    mark_dispatched(str(_dispatch_qid))
+                except Exception:
+                    logger.debug("queue dispatch mark failed", exc_info=True)
             _dispatch_override = (
                 _queued_item_max_iterations(_current_max_iterations())
                 if _dispatch_qid

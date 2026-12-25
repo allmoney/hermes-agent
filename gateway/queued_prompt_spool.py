@@ -85,6 +85,12 @@ def _answer_probe(db, session_id, platform_message_id):
 # guards against same-process double-injection (e.g. after a /reset that
 # clears live state but not the spool while the current item is mid-run).
 _started: set[str] = set()
+# DEC25_DISPATCH_MARK: queue_ids, которые ход РЕАЛЬНО взял в работу в этом
+# процессе. Отдельно от ``_started``: там же лежат элементы, восстановленные
+# при рестарте (идемпотентность restore), а они не «в работе», а «ждут хода».
+# Гейт сверки DEC24_RECONCILE_SKIP_INFLIGHT обязан смотреть именно сюда,
+# иначе после рестарта он отключает сверку целиком (25.12: 121 элемент).
+_in_flight: set[str] = set()
 
 
 def _path() -> Path:
@@ -173,6 +179,64 @@ def _write(items: list[dict[str, Any]]) -> None:
             pass
 
 
+def mark_dispatched(item_id: str | None) -> bool:
+    """DEC25_DISPATCH_MARK: «элемент реально взят в работу ходом».
+
+    Живой дефект 25.12: ``mark_started`` вызывался ТОЛЬКО из
+    ``restore_into_runner`` и carryover-replay, то есть метку «начата»
+    получал каждый элемент, восстановленный при рестарте (02:11:12 —
+    121 запись разом), а реальное взятие в работу не отмечалось никогда.
+    Панель рисовала 121 🔒 из 123 незавершённых, и бейдж переставал
+    отражать работу.
+
+    Теперь два разных факта: ``metadata.restored_at`` — «поднят из спула»,
+    ``metadata.queue_started_at`` — «ход действительно начал этот элемент».
+    """
+    if not item_id:
+        return False
+    with _LOCK:
+        items = _read()
+        for item in items:
+            if str(item.get("id")) != str(item_id):
+                continue
+            metadata = item.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                item["metadata"] = metadata
+            if metadata.get("queue_started_at"):
+                return False
+            metadata["queue_started_at"] = time.time()
+            _write(items)
+            _in_flight.add(str(item_id))
+            _audit("dispatched", str(item_id))
+            return True
+    return False
+
+
+def mark_restored(item_id: str | None) -> bool:
+    """DEC25_DISPATCH_MARK: «элемент поднят из спула после рестарта».
+
+    Отдельная метка, чтобы «восстановлен» не читался панелью как «в работе».
+    """
+    if not item_id:
+        return False
+    with _LOCK:
+        items = _read()
+        for item in items:
+            if str(item.get("id")) != str(item_id):
+                continue
+            metadata = item.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                item["metadata"] = metadata
+            if metadata.get("restored_at"):
+                return False
+            metadata["restored_at"] = time.time()
+            _write(items)
+            return True
+    return False
+
+
 def mark_started(item_id: str | None) -> bool:
     """DEC12_QUEUE_STARTED: durable-отметка «элемент взят в работу».
     Панель /q рисует три состояния: ожидает → 🔒 начата → ✓ отдана, причём
@@ -231,6 +295,7 @@ def clear_started(item_id: str | None, *, reason: str = "") -> bool:
             if not metadata.get("queue_started_at"):
                 return False
             metadata.pop("queue_started_at", None)
+            _in_flight.discard(str(item_id))
             try:
                 metadata["requeue_count"] = int(metadata.get("requeue_count") or 0) + 1
             except Exception:
@@ -655,6 +720,31 @@ def _topical_overlap(prompt: str, answer: str) -> bool:
 
 
 
+def _user_message_continues_task(task: str, message: str) -> bool:
+    """DEC24_RETRY_STORM_SAME_TASK.
+
+    «спасибо» после дубля — продолжение (DEC13). Следующая задача очереди
+    приходит как `[Replying to: ...]` без пересечения с этой задачей — нет.
+    Системные отметки о капе — тоже нет.
+    """
+    raw = message or ""
+    low = raw.lower().lstrip()
+    if not low:
+        return False
+    head = low[:240]
+    if (
+        head.startswith("[system")
+        or "[context compaction" in head
+        or "you've reached the maximum" in head
+        or "operation interrupted" in head
+        or "maximum number of tool-calling iterations" in head
+    ):
+        return False
+    if low.startswith("[replying to:") and not _topical_overlap(task, raw):
+        return False
+    return True
+
+
 def reconcile_delivered(
     session_key: str,
     *,
@@ -694,7 +784,11 @@ def reconcile_delivered(
     # замер 24.12 показал её у 136 из 138 pending (самая старая — 4.5 суток), то
     # есть гейт по metadata выключил бы сверку целиком.
     try:
-        items = [x for x in items if str(x.get("id")) not in _started]
+        # DEC25_DISPATCH_MARK: только реально взятые ходом. ``_started`` содержит
+        # и восстановленные при рестарте (идемпотентность restore), то есть
+        # после рестарта 121 элемент выглядел «в работе» и сверка глушилась
+        # целиком (живой замер 25.12: 471 reconcile_skipped за сутки, 1 закрытие).
+        items = [x for x in items if str(x.get("id")) not in _in_flight]
     except Exception:
         pass
     if not items:
@@ -843,27 +937,50 @@ def reconcile_delivered(
                     _dup_last_id = _ans_id
                 if _dup > 1:
                     # DEC13_RECONCILE_DUP_STORM_CONTINUATION
-                    # Было: любой повтор ответа навсегда блокировал ack, и
-                    # элемент висел «начат, но не завершён» даже когда ответ
-                    # давно доставлен. Дубли — СИМПТОМ retry-шторма (промпт
-                    # вставлялся повторно, каждый раз рождая копию ответа), а не
-                    # доказательство недоставки. Если ПОСЛЕ последней копии
-                    # пользователь написал ещё раз — диалог продолжился, значит
-                    # ответ дошёл; закрываем с отдельной причиной. Если тишина —
-                    # по-прежнему fail closed и ждём явного ack.
+                    # DEC24_RETRY_STORM_SAME_TASK: «пользователь написал ещё раз»
+                    # в общей сессии /q — не доказательство доставки. Нужно
+                    # сообщение про ЭТУ задачу. Ответ старше явного reopen
+                    # тоже не может закрыть элемент заново.
                     try:
-                        _cont = con.execute(
-                            "SELECT 1 FROM messages WHERE role = 'user' AND id > ? "
-                            "AND session_id = ? LIMIT 1",
-                            (_dup_last_id, hit[1]),
+                        _reopened_at = float((item.get("metadata") or {}).get("reopened_at") or 0)
+                    except (TypeError, ValueError):
+                        _reopened_at = 0.0
+                    _ans_ts = 0.0
+                    try:
+                        _ans_ts_row = con.execute(
+                            "SELECT timestamp FROM messages WHERE id = ?",
+                            (_ans_id,),
                         ).fetchone()
+                        if _ans_ts_row and _ans_ts_row[0] is not None:
+                            _ans_ts = float(_ans_ts_row[0])
                     except Exception:
-                        _cont = None
+                        _ans_ts = 0.0
+                    if _reopened_at and _ans_ts and _ans_ts < _reopened_at:
+                        _audit(
+                            "reconcile_skipped",
+                            str(item.get("id")),
+                            reason="answer_predates_reopen",
+                            exit_reason=f"msg={_ans_id} copies={_dup}",
+                            session_id=str(hit[1] or session_key),
+                        )
+                        continue
+                    try:
+                        _cont_rows = con.execute(
+                            "SELECT content FROM messages WHERE role = 'user' AND id > ? "
+                            "AND session_id = ? ORDER BY id ASC LIMIT 8",
+                            (_dup_last_id, hit[1]),
+                        ).fetchall()
+                    except Exception:
+                        _cont_rows = []
+                    _cont = any(
+                        _user_message_continues_task(text, str(r[0] or ""))
+                        for r in _cont_rows
+                    )
                     if not _cont:
                         _audit(
                             "reconcile_skipped",
                             str(item.get("id")),
-                            reason="duplicate_answers_retry_storm",
+                            reason="continuation_not_this_task",
                             exit_reason=f"msg={_ans_id} copies={_dup}",
                             session_id=str(hit[1] or session_key),
                         )
@@ -1271,7 +1388,8 @@ def carry_over_requeue(runner: Any, items: list[dict[str, Any]]) -> int:
             runner._enqueue_fifo(session_key, event, adapter)
             with _LOCK:
                 _started.add(str(item.get("id")))
-            mark_started(str(item.get("id")))
+            # DEC25_DISPATCH_MARK: восстановление — не «взято в работу».
+            mark_restored(str(item.get("id")))
             injected += 1
         except Exception:
             _LOG.warning("Failed to re-attach carried-over queue item", exc_info=True)
@@ -1519,7 +1637,8 @@ def restore_into_runner(runner: Any, session_key: str | None = None) -> int:
             runner._enqueue_fifo(item["session_key"], event, adapter)
             with _LOCK:
                 _started.add(item_id)
-            mark_started(item_id)
+            # DEC25_DISPATCH_MARK: восстановление — не «взято в работу».
+            mark_restored(item_id)
             restored += 1
         except Exception:
             # Keep the ledger entry for the next startup; a missing adapter or
