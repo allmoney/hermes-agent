@@ -1474,6 +1474,21 @@ def restore_into_runner(runner: Any, session_key: str | None = None) -> int:
                     # SEP15_SERVED_LEDGER: already delivered - settled
                     # evidence, not pending work; never inject it again.
                     continue
+                # DEC25_WORKER_CLAIM_RESPECT: параллельный воркер
+                # (q-worker.py) уже захватил эту запись и исполняет её сам.
+                # Без этой проверки гейтвей подхватил бы ту же задачу и
+                # выполнил её второй раз. Захват протухает (CLAIM_TTL),
+                # поэтому упавший воркер не блокирует запись навсегда.
+                _cm = item.get("metadata") or {}
+                if _cm.get("claimed_by"):
+                    _cts = _cm.get("claimed_at")
+                    try:
+                        _alive = (time.time() - float(_cts)) <= 7200
+                    except (TypeError, ValueError):
+                        _alive = False
+                    if _alive:
+                        continue
+
             source = SessionSource.from_dict(item["source"])
             adapter = runner._adapter_for_source(source)
             if adapter is None:
