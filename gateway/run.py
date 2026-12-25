@@ -9740,6 +9740,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         overflow = _q_state.conversation.queued_events if _q_state else None
         if not overflow:
             return pending_event
+        # DEC25_WORKER_CLAIM_RESPECT (memory path): голова overflow могла быть
+        # захвачена q-worker.py прямо сейчас. Выполнять её здесь — значит
+        # сделать ту же задачу дважды (воркер закроет её своим serve, а этот
+        # ход отчитается по ней же). Снимаем захваченные с головы; порядок
+        # FIFO остальных не меняется.
+        try:
+            from gateway.queued_prompt_spool import is_claimed_by_worker
+            _dropped = 0
+            while overflow:
+                _qid = str(
+                    (getattr(overflow[0], "metadata", None) or {}).get("queue_id") or ""
+                )
+                if not _qid or not is_claimed_by_worker(_qid):
+                    break
+                logger.info(
+                    "DEC25_WORKER_CLAIM_RESPECT: skip claimed-by-worker queue_id=%s",
+                    _qid,
+                )
+                overflow.pop(0)
+                _dropped += 1
+            if _dropped and not overflow:
+                return pending_event
+        except Exception:
+            logger.debug("DEC25_WORKER_CLAIM_RESPECT memory check failed", exc_info=True)
         next_queued = overflow.pop(0)
         if pending_event is None:
             return next_queued

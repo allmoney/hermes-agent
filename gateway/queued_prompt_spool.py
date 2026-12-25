@@ -154,6 +154,30 @@ def _read() -> list[dict[str, Any]]:
         return []
 
 
+def is_claimed_by_worker(queue_id: str, ttl: float = 7200.0) -> bool:
+    """DEC25_WORKER_CLAIM_RESPECT (memory path): взят ли элемент воркером.
+
+    restore_into_runner фильтрует захваченные записи при восстановлении из
+    файла, но живой гейтвей держит уже загруженные события в памяти
+    (pending_slot / queued_events) и достаёт их оттуда мимо файла. Без этой
+    проверки гейтвей и q-worker.py выполняют одну задачу дважды. Захват
+    протухает по ttl, поэтому упавший воркер не блокирует запись навсегда.
+    """
+    if not queue_id:
+        return False
+    for item in _read():
+        if str(item.get("id") or "") != str(queue_id):
+            continue
+        meta = item.get("metadata") or {}
+        if not meta.get("claimed_by"):
+            return False
+        try:
+            return (time.time() - float(meta.get("claimed_at") or 0)) <= ttl
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 def _write(items: list[dict[str, Any]]) -> None:
     path = _path()
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
