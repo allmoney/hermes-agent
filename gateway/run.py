@@ -9509,6 +9509,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         )
         if queued_turn_should_retry(result):
             await self._requeue_provider_failed_event(session_key, adapter, event)
+        elif result.get("queued_first_undelivered"):
+            # DEC25_UNDELIVERED_NOT_DELIVERED: produced answer never confirmed
+            # as sent (Telegram timeout). Acking here closes work the user never
+            # saw; keep the item at FIFO head and self-wake.
+            self._log.warning(
+                "Queued turn %s: first response not delivered; retaining item",
+                queue_id,
+            )
+            self._retain_queued_event_after_abort(session_key, adapter, event)
+            self._schedule_queued_retry(session_key, adapter)
         elif queued_turn_capped(result):
             # DEC23_CAP_CONTINUATION: capped turn = pause, not delivery.
             await self._requeue_capped_event(session_key, adapter, event)
@@ -23550,8 +23560,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         reply_to_message_id: Optional[str] = None,
         user_reply_to: Optional[str] = None,
         suppress_reply: bool = False,
-    ) -> None:
-        """Deliver a queued response using the normal text+attachment split."""
+    ) -> Any:
+        """Deliver a queued response using the normal text+attachment split.
+
+        DEC25_UNDELIVERED_NOT_DELIVERED: returns the ``SendResult`` of the
+        text send so the caller can tell a confirmed delivery from a silent
+        failure.  Before this the helper returned ``None`` unconditionally,
+        the ``not confirmed; sending first response before continuing``
+        branch threw the result away, and a Telegram timeout (measured
+        25.12 05:09/05:14) left the item ``started`` forever: the turn moved
+        on, the answer was never re-sent, the queue could not ack.
+        """
         # DEC11_QUEUED_FIRST_SUPPRESS: the text delivered here belongs to the
         # turn that has just COMPLETED (the outer event), while the durable
         # queue anchor belongs to the FOLLOW-UP item that has not run yet.
@@ -23605,18 +23624,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
         except Exception:
             pass
+        _text_send_result: Any = None
         if not text_already_delivered:
             text_content = _strip_response_attachments_for_direct_send(response, adapter)
             if text_content:
                 if reply_to_message_id is not None:
-                    await adapter.send(
+                    _text_send_result = await adapter.send(
                         source.chat_id,
                         text_content,
                         reply_to=reply_to_message_id,
                         metadata=_queued_metadata,
                     )
                 else:
-                    await adapter.send(
+                    _text_send_result = await adapter.send(
                         source.chat_id,
                         text_content,
                         metadata=_queued_metadata,
@@ -23627,7 +23647,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # the ``not agent_result.get("failed")`` guard on the completed-turn
         # delivery path.
         if not deliver_media:
-            return
+            return _text_send_result
 
         synthetic_event = MessageEvent(
             text="",
@@ -23640,6 +23660,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             adapter,
             thread_metadata=metadata,
         )
+        # DEC25_UNDELIVERED_NOT_DELIVERED: media follows only after the text
+        # outcome is known; return it so the caller can requeue on failure.
+        return _text_send_result
 
     async def _run_background_task(
         self,
@@ -30894,6 +30917,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             if pending_event or pending:
                 logger.debug("Processing pending message: '%s...'", pending[:40])
+                # DEC25_UNDELIVERED_NOT_DELIVERED: set when the completed turn's
+                # answer could not be confirmed as sent. The settle chain below
+                # must then keep the durable item pending instead of acking a
+                # delivery the user never received.
+                _queued_first_undelivered = False
 
                 # Clear the adapter's interrupt event so the next _run_agent call
                 # doesn't immediately re-trigger the interrupt before the new agent
@@ -31035,7 +31063,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             # ``event_message_id`` here shipped a neighbouring
                             # task's message id as reply_to and the answer
                             # quoted an unrelated message (dec10 user report).
-                            await self._deliver_queued_first_response(
+                            _queued_first_send = await self._deliver_queued_first_response(
                                 first_response,
                                 source=_queued_delivery_source,
                                 adapter=adapter,
@@ -31063,6 +31091,78 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 # только fallback, когда текущего нет.
                                 suppress_reply=False,
                             )
+                            # DEC25_UNDELIVERED_NOT_DELIVERED: an unconfirmed
+                            # first response used to be logged and abandoned
+                            # ("delivery not confirmed; sending ..."), so a
+                            # Telegram timeout (25.12 05:09/05:14) left the
+                            # item started with its answer lost. Retry the send
+                            # once; if it still fails, owe the text durably so
+                            # the next boot redelivers it instead of dropping.
+                            _q_send_ok = getattr(_queued_first_send, "success", None)
+                            if _q_send_ok is False:
+                                _q_retry = None
+                                try:
+                                    _q_retry = await self._deliver_queued_first_response(
+                                        first_response,
+                                        source=_queued_delivery_source,
+                                        adapter=adapter,
+                                        metadata=_queued_delivery_metadata,
+                                        event_message_id=_queued_delivery_anchor,
+                                        text_already_delivered=False,
+                                        deliver_media=False,
+                                        reply_to_message_id=_queued_item_reply_anchor(
+                                            _queued_delivery_anchor,
+                                            _queued_user_reply_to(pending_event, source),
+                                        ),
+                                        suppress_reply=False,
+                                    )
+                                except Exception as _q_retry_err:
+                                    logger.warning(
+                                        "Queued first-response retry raised: %s",
+                                        _q_retry_err,
+                                    )
+                                if not getattr(_q_retry, "success", False):
+                                    _q_oid = (
+                                        (getattr(pending_event, "metadata", None) or {})
+                                        .get("queue_id")
+                                    )
+                                    try:
+                                        from gateway.delivery_ledger import (
+                                            record_obligation,
+                                        )
+
+                                        record_obligation(
+                                            obligation_id=str(
+                                                _q_oid
+                                                or f"queued_first:{next_session_key or '?'}"
+                                            ),
+                                            session_key=str(next_session_key or ""),
+                                            platform=str(getattr(source, "platform", "") or ""),
+                                            chat_id=str(getattr(source, "chat_id", "") or ""),
+                                            thread_id=getattr(source, "thread_id", None),
+                                            content=first_response,
+                                        )
+                                        logger.error(
+                                            "DEC25_UNDELIVERED_NOT_DELIVERED: queued "
+                                            "first response for %s not delivered after "
+                                            "retry (%s); recorded as delivery "
+                                            "obligation for redelivery",
+                                            _q_oid or "?",
+                                            getattr(_q_retry, "error", None)
+                                            or getattr(_queued_first_send, "error", None),
+                                        )
+                                    except Exception:
+                                        logger.error(
+                                            "DEC25_UNDELIVERED_NOT_DELIVERED: failed to "
+                                            "record delivery obligation for %s",
+                                            _q_oid or "?",
+                                            exc_info=True,
+                                        )
+                                    # The answer never reached the user, so this
+                                    # turn must not settle as delivered: carry
+                                    # the fact to the settle chain below, which
+                                    # keeps the item pending.
+                                    _queued_first_undelivered = True
                         except Exception as e:
                             logger.warning("Failed to send first response before queued message: %s", e)
                     # Release deferred bg-review notifications now that the
@@ -31266,6 +31366,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 next_session_key,
                                 self._adapter_for_source(next_source),
                                 pending_event,
+                            )
+                        elif _queued_first_undelivered:
+                            # DEC25_UNDELIVERED_NOT_DELIVERED: the answer was
+                            # produced but never confirmed as sent (Telegram
+                            # timeout). Acking here would close a task the user
+                            # never saw. Retain at FIFO head and self-wake.
+                            logger.warning(
+                                "Queued turn %s: first response not delivered; "
+                                "retaining item and re-waking",
+                                queue_id,
+                            )
+                            self._retain_queued_event_after_abort(
+                                next_session_key,
+                                self._adapter_for_source(next_source),
+                                pending_event,
+                            )
+                            self._schedule_queued_retry(
+                                next_session_key,
+                                self._adapter_for_source(next_source),
                             )
                         elif queued_turn_capped(followup_result):
                             # DEC23_CAP_CONTINUATION: the cap ended the turn

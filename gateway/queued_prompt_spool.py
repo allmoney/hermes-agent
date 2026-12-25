@@ -417,8 +417,14 @@ def queued_turn_succeeded(result: Any) -> bool:
     compaction.  The normal text-response exit is the narrow success contract
     for durable queue acknowledgement. Gateway-sanitized provider error text
     must also remain pending even when it carries a text-response exit reason.
+
+    DEC25_UNDELIVERED_NOT_DELIVERED: a produced answer that never reached the
+    platform (Telegram timeout) is not a delivery either — the ``queue_id``
+    key is set by the gateway when the first-response send fails twice.
     """
     if not isinstance(result, dict):
+        return False
+    if result.get("queued_first_undelivered"):
         return False
     reason = str(result.get("turn_exit_reason") or "")
     final_response = result.get("final_response")
@@ -1087,6 +1093,11 @@ def queued_turn_served(result: Any) -> bool:
     deliveries the user actually received stop counting as undone work.
     """
     if not isinstance(result, dict):
+        return False
+    if result.get("queued_first_undelivered"):
+        # DEC25_UNDELIVERED_NOT_DELIVERED: the answer was produced but the
+        # send failed — the user saw nothing, so this is not a delivery even
+        # under an otherwise serviceable exit reason.
         return False
     if queued_turn_should_retry(result):
         return False
