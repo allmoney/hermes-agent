@@ -3851,7 +3851,19 @@ def looks_like_codex_intermediate_ack(
                 r"сверя|слуша|куриру|правлю|переписыва|выясня|уточня)"
                 r"(?!\w*(?:л|ла|ли|лся|лась|лись)\b)|"
                 r"сейчас\s+сделаю|сразу\s+(?:пишу|создаю|сделаю)|"
-                r"через\s+execute_code|через\s+write_file)"
+                r"через\s+execute_code|через\s+write_file|"
+                # NEXTSTEP_HANDOFF_NOV01: a turn that ends by naming the next
+                # step instead of taking it. Three consecutive stops on the
+                # vault-index task ended with "Дальше — X", "Следующий шаг — X",
+                # "Продолжаю с оставшихся пунктов" — none of these literal
+                # forms existed, so the detector returned False and the turn
+                # ended as if the work were finished. A plan in prose is not
+                # completion; the action must be taken in the same turn.
+                r"дальше\s*[—–:-]|следующ\w*\s+шаг|"
+                r"next\s+step\s*[—–:-]|then\s+i['’]?ll\b|"
+                # MODEB_RU_RESUME_NOV01: "продолжаю с ..." resumes work in prose.
+                r"продолжаю\s+с\b"
+                r")"
             ),
             assistant_text,
             re.IGNORECASE,
@@ -3859,6 +3871,21 @@ def looks_like_codex_intermediate_ack(
     )
     if not has_future_ack:
         return False
+
+    # NEXTSTEP_IMPLIES_ACTION_NOV01: "Дальше — X" / "Следующий шаг — X" /
+    # "Next step — X" already name the pending action. These forms were added
+    # to has_future_ack above, but they then died at the action_markers gate:
+    # the same turn's wording («вынос тела», «заголовки references/») is not in
+    # the marker list, so the detector returned False and the turn ended as if
+    # finished. A next-step handoff IS an announced action — skip the marker
+    # gate for those forms only, not for the broader verb list.
+    if re.search(
+        r"(?:^|[\s.,;:!?«\"'(—–-])(?:дальше\s*[—–:-]|следующ\w*\s+шаг|next\s+step'?\s*[—–:-])"
+        r"|then\s+i['’]?ll\b",
+        assistant_text,
+        re.IGNORECASE,
+    ):
+        return True
 
     action_markers = (
         "look into",

@@ -245,6 +245,35 @@ class TestTruncatedPartJoining:
         assert _join_truncated_parts(["line one\n", "line two"]) == "line one\nline two"
         assert _join_truncated_parts(["word", " next"]) == "word next"
 
+    def test_regenerated_draft_replaces_fragment(self):  # HANDOFF_PATCH_SEP21_DUP_DRAFT_GUARD
+        '''#sep21 - a re-generation must not be glued to the fragment it restates.'''
+        from agent.conversation_loop import _join_truncated_parts
+        fragment = (
+            'Не чиню — **уже починено и стабильно зелёное**. Проверил по всем независимым '
+            'источникам, алерт от 14.09 был устаревшим: таблица источников ниже показывает '
+            'последний вывод крона 06:21, без Traceback во всех 50 файлах, фиксы уже в коде, '
+            'а очередь пуста — без served и с разумным лимитом.'
+        )
+        regenerated = fragment.replace('06:21', '06:31') + ' Что это было — разбор ниже.'
+        assert _join_truncated_parts([fragment, regenerated]) == regenerated
+        assert _join_truncated_parts([regenerated, fragment]) == fragment
+
+    def test_genuine_continuation_still_glues(self):
+        '''#sep21 - two different texts keep the old gluing behaviour.'''
+        from agent.conversation_loop import _join_truncated_parts
+        head = (
+            'Проверил всё по независимым источникам: таблица ниже показывает статус каждого '
+            'из них по отдельности, включая последний прогон крона, журнал юнита, файлы '
+            'состояния и расписание ближайших тиков; расхождений не нашёл и правок не делал, '
+            'потому что чинить нечего — всё зелёное.'
+        )
+        tail = (
+            'Отдельно перепроверил очередь: глубина считается по записям без served_at, '
+            'аудит лежит рядом, и за последние сутки ни одного зависшего элемента не '
+            'осталось, поэтому дополнительных действий не требуется.'
+        )
+        assert _join_truncated_parts([head, tail]) == head + chr(10) + tail
+
     def test_degenerate_inputs(self):
         from agent.conversation_loop import _join_truncated_parts
         assert _join_truncated_parts([]) == ""

@@ -238,6 +238,7 @@ gateway:
     title_rejected:        "\n⚠️ Titre refusé : {error}"
     title_error_untitled:  "\n⚠️ {error} — session démarrée sans titre."
     title_empty_untitled:  "\n⚠️ Le titre est vide après nettoyage — session démarrée sans titre."
+    queue_carried:         "\n\n📦 Reportées de la session précédente : {count} tâche(s) en file — elles restent dans /queue et seront exécutées."
     tip:                   "\n✦ Astuce : {tip}"
 
   restart:

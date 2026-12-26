@@ -164,7 +164,20 @@ def _reply_anchor_for_event(event) -> str | None:
         return None
     if platform == "feishu" and thread_id and getattr(event, "reply_to_message_id", None):
         return getattr(event, "reply_to_message_id", None)
-    return getattr(event, "message_id", None)
+    # HANDOFF_PATCH_NOV24_QUEUE_REPLY_ANCHOR_FALLBACK
+    anchor = getattr(event, "message_id", None)
+    if not anchor:
+        # nov24: события, поднятые из durable-очереди /q, могут потерять
+        # message_id при пересборке — тогда ответ уходил без цитаты, и владелец
+        # не мог тапнуть к своему сообщению с постановкой задачи. Спул хранит
+        # исходный id в metadata.queue_reply_anchor; используем его как якорь.
+        meta = getattr(event, "metadata", None) or {}
+        if isinstance(meta, dict):
+            anchor = (
+                meta.get("queue_reply_anchor")
+                or meta.get("queue_platform_message_id")
+            )
+    return anchor
 
 
 def should_send_media_as_audio(platform, ext: str, is_voice: bool = False) -> bool:
@@ -3416,6 +3429,40 @@ class BasePlatformAdapter(ABC):
     def fatal_error_retryable(self) -> bool:
         return self._fatal_error_retryable
 
+    # --- queued-follow-up reply anchoring (sep15) -------------------------
+    # HANDOFF_PATCH_SEP15_FINAL_REPLY_ANCHOR
+    # An in-band queued (/queue) follow-up turn answers a NEWER user message,
+    # but its text is returned to the OUTER _process_message_background call,
+    # whose reply anchor is the message that started the busy turn.  Sending
+    # it that way quotes the user's earlier message from a different task
+    # (observed 2026-09-14: the AA CI/GDP answer was attached to the INDEEPA
+    # balance question).  The runner publishes the pending item's anchor with
+    # publish_final_reply_anchor() before recursing; the delivery phase takes
+    # it with take_final_reply_anchor() and replies to the right message.
+    def publish_final_reply_anchor(self, session_key: str, anchor: Any) -> None:
+        """Remember the message the not-yet-delivered turn result answers."""
+        text = "" if anchor is None else str(anchor).strip()
+        if not session_key or not text:
+            return
+        store = getattr(self, "_final_reply_anchors", None)
+        if store is None:
+            store = {}
+            self._final_reply_anchors = store
+        store[str(session_key)] = text
+
+    def take_final_reply_anchor(self, session_key: str) -> Optional[str]:
+        """Consume the published anchor for ``session_key`` (None if absent).
+
+        Consuming (not reading) keeps a stale anchor from re-anchoring a later
+        turn: whatever is still published when the delivery phase runs belongs
+        to the response being sent now, and anything left over is dropped at
+        the next turn's entry.
+        """
+        store = getattr(self, "_final_reply_anchors", None)
+        if not store or not session_key:
+            return None
+        return store.pop(str(session_key), None)
+
     def _should_auto_tts_for_chat(self, chat_id: str) -> bool:
         """Whether auto-TTS on voice input should fire for ``chat_id``.
 
@@ -5065,6 +5112,16 @@ class BasePlatformAdapter(ABC):
         ``validate_media_delivery_path`` accepts the path so undeliverable
         paths stay visible for debugging.
         """
+        # HANDOFF_PATCH_SEP18_RAW_TOOLCALL_FILTER: this is the single
+        # display-clean seam every streaming send path calls, so raw tool-call
+        # text (a preamble plus the bare JSON call emitted as CONTENT by
+        # providers without a native tool_calls channel) is dropped here.  An
+        # empty remainder is suppressed by the send paths' empty-text guards.
+        from gateway.response_filters import strip_raw_tool_call_preamble
+
+        text = strip_raw_tool_call_preamble(text)
+        if not text:
+            return text
         if (
             "MEDIA:" not in text
             and "[[audio_as_voice]]" not in text
@@ -5525,6 +5582,23 @@ class BasePlatformAdapter(ABC):
             return self
         return live_adapter
 
+    def _dec15_register_outgoing(self, chat_id, message_id) -> None:
+        """DEC15_TASK_ANCHOR_WINS: каждый успешный send → реестр исходящих.
+
+        Гейтвей отличает «пользователь ответил на наше сообщение» от «ответил на
+        своё» только по реестру `~/.hermes/state/tg-outgoing-ids.txt`. Его
+        пополняли лишь rich-путь и один legacy-путь, поэтому ответы, ушедшие
+        через queued-first/стриминг, в реестр не попадали — и следующий ответ
+        цитировал собственный бабл вместо сообщения с задачей (dec15).
+        """
+        try:
+            if not message_id:
+                return
+            from gateway.tg_anchor_audit import register_outgoing
+            register_outgoing(str(chat_id), {"message_id": str(message_id)})
+        except Exception:
+            pass
+
     async def _send_with_retry(
         self,
         chat_id: str,
@@ -5551,6 +5625,7 @@ class BasePlatformAdapter(ABC):
         )
 
         if result.success:
+            self._dec15_register_outgoing(chat_id, getattr(result, "message_id", None))
             return result
 
         error_str = result.error or ""
@@ -5585,6 +5660,7 @@ class BasePlatformAdapter(ABC):
                 )
                 if result.success:
                     logger.info("[%s] Send succeeded on retry %d", self.name, attempt)
+                    self._dec15_register_outgoing(chat_id, getattr(result, "message_id", None))
                     return result
                 error_str = result.error or ""
                 if result.retry_after is not None:
@@ -5614,6 +5690,8 @@ class BasePlatformAdapter(ABC):
         )
         if not fallback_result.success:
             logger.error("[%s] Fallback send also failed: %s", self.name, fallback_result.error)
+        else:
+            self._dec15_register_outgoing(chat_id, getattr(fallback_result, "message_id", None))
         return fallback_result
 
     @staticmethod
@@ -6300,6 +6378,9 @@ class BasePlatformAdapter(ABC):
         # Fall back to a new Event only if the entry was removed externally.
         interrupt_event = self._active_sessions.get(session_key) or asyncio.Event()
         self._active_sessions[session_key] = interrupt_event
+
+        # sep15: drop stale queued-follow-up reply anchors for this session.
+        self.take_final_reply_anchor(session_key)
         
         # Start continuous typing indicator (refreshes every 2 seconds).
         # Gated per-platform: when typing_indicator=False the refresh loop is
@@ -6344,6 +6425,21 @@ class BasePlatformAdapter(ABC):
             # string, and remember the TTL + platform capability so the
             # post-send block can schedule the deletion.
             response, _ephemeral_ttl = self._unwrap_ephemeral(response)
+
+            # sep15 (HANDOFF_PATCH_SEP15_FINAL_REPLY_ANCHOR): the handler may
+            # have answered an in-band queued (/queue) follow-up whose message
+            # is newer than the event that started this (already completed)
+            # turn.  When it did, it published that message's id, so deliver
+            # the response as a reply to the message it actually answers
+            # instead of re-anchoring it to the outer event.
+            _delivery_reply_anchor = self.take_final_reply_anchor(session_key)
+            # BUNDLED_PATCH_OCT08_REPLY_ANCHOR_QUEUE_ONLY: distinguish "the
+            # handler published a queued follow-up's id" from the generic
+            # per-event fallback below. Only the former may override the
+            # notify metadata's reply target.
+            _queued_reply_anchor = _delivery_reply_anchor is not None
+            if _delivery_reply_anchor is None:
+                _delivery_reply_anchor = _reply_anchor_for_event(event)
 
             # Send response if any.  A None/empty response is normal when
             # streaming already delivered the text (already_sent=True) or
@@ -6450,6 +6546,23 @@ class BasePlatformAdapter(ABC):
                 # metadata stays unmarked and progress bubbles remain
                 # thread-strict.
                 _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
+                # sep15 (HANDOFF_PATCH_SEP15_FINAL_REPLY_ANCHOR): keep the
+                # notify metadata's reply target in step with the anchor the
+                # delivery phase resolved (queued follow-up vs outer event).
+                # BUNDLED_PATCH_OCT08_REPLY_ANCHOR_QUEUE_ONLY: apply this only
+                # when the handler actually answered an in-band queued
+                # follow-up (take_final_reply_anchor published an id), and
+                # only for Telegram — the generic per-event fallback must not
+                # stamp a reply key onto ordinary unthreaded DM deliveries
+                # (regression: TTS voice metadata gained an unexpected
+                # telegram_reply_to_message_id) nor onto non-Telegram
+                # platforms whose adapters never consume it.
+                if (
+                    _queued_reply_anchor
+                    and _delivery_reply_anchor
+                    and _platform_name(getattr(event.source, "platform", None)) == "telegram"
+                ):
+                    _final_thread_metadata["telegram_reply_to_message_id"] = _delivery_reply_anchor
 
                 # Auto-TTS: if voice message, generate audio FIRST (before sending text)
                 # Gated via ``_should_auto_tts_for_chat``: fires when the chat has
@@ -6561,7 +6674,7 @@ class BasePlatformAdapter(ABC):
                         len(text_content),
                         event.source.chat_id,
                     )
-                    _reply_anchor = _reply_anchor_for_event(event)
+                    _reply_anchor = _delivery_reply_anchor or _reply_anchor_for_event(event)
                     # Delivery-obligation ledger: durably record the final
                     # response BEFORE the send attempt so a gateway crash
                     # between finalize and platform ACK can redeliver it on

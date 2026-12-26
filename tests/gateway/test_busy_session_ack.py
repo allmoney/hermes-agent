@@ -295,6 +295,45 @@ class TestBusySessionAck:
         assert "Steered" not in content
 
     @pytest.mark.asyncio
+    async def test_queue_ack_shows_durable_queue_depth(self, monkeypatch):
+        """Busy queue acknowledgements count the durable spool, not RAM FIFO."""
+        import gateway.run as _gr
+
+        monkeypatch.setattr(_gr, "_load_gateway_config", lambda: {})
+        runner, _sentinel = _make_runner()
+        runner._busy_input_mode = "queue"
+        runner._queue_or_replace_pending_event = MagicMock()
+        runner._durable_queue_depth = MagicMock(return_value=5)
+        adapter = _make_adapter()
+        event = _make_event(text="queue this")
+        sk = build_session_key(event.source)
+        runner.adapters[event.source.platform] = adapter
+        runner._running_agents[sk] = MagicMock()
+
+        await runner._handle_active_session_busy_message(event, sk)
+
+        runner._durable_queue_depth.assert_called_once_with(sk, adapter=adapter)
+        content = adapter._send_with_retry.call_args.kwargs["content"]
+        assert "Queued for the next turn. (5 still to answer, this one included)" in content
+
+    def test_durable_queue_depth_handles_unscoped_legacy_items(self, monkeypatch):
+        """Legacy raw spool entries count only for an unambiguous session."""
+        import gateway.queued_prompt_spool as spool
+
+        runner, _sentinel = _make_runner()
+        items = [
+            {"id": "known", "session_key": "session-a"},
+            "legacy queued prompt",
+        ]
+        monkeypatch.setattr(spool, "pending", lambda: items)
+        assert runner._durable_queue_depth("session-a") == 2
+        assert runner._durable_queue_depth("session-b") == 0
+
+        items.append({"id": "other", "session_key": "session-b"})
+        assert runner._durable_queue_depth("session-a") == 1
+        assert runner._durable_queue_depth("session-b") == 1
+
+    @pytest.mark.asyncio
     async def test_steer_mode_falls_back_to_queue_when_agent_pending(self):
         """If agent is still starting (sentinel), steer mode falls back to queue."""
         runner, sentinel = _make_runner()

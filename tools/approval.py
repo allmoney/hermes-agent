@@ -1218,11 +1218,13 @@ def _home_prefix_fold_regex(path: str):
     if not path:
         return None
     components = [c for c in re.split(r"[/\\]+", path) if c]
-    # Require at least two non-empty components below the root. For POSIX this
-    # mirrors the historical ``count("/") >= 2`` guard (``/home/alice`` folds,
-    # ``/home`` does not); for Windows it rejects a bare drive root (``C:\\``)
-    # while accepting a real home (``C:\\Users\\alice``).
-    if len(components) < 2:
+    # Reject only a truly empty / root-only path (``/``, ``C:\\``, ``""``).
+    # A single-component POSIX home (``/root``, ``/vagrant``) is legitimate and
+    # must fold: without it `cat key >> /root/.ssh/authorized_keys` is never
+    # rewritten to the `~/.ssh/...` static sensitive-path patterns, so
+    # detect_dangerous_command silently approves an authorized_keys implant
+    # when the agent runs as root.
+    if not components:
         return None
     body = r"[/\\]+".join(re.escape(c) for c in components)
     # Optional leading root separator (POSIX ``/`` or UNC ``\\``); a Windows

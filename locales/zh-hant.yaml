@@ -238,6 +238,7 @@ gateway:
     title_rejected:        "\n⚠️ 標題遭拒絕：{error}"
     title_error_untitled:  "\n⚠️ {error} — 工作階段以未命名方式啟動。"
     title_empty_untitled:  "\n⚠️ 清理後標題為空 — 工作階段以未命名方式啟動。"
+    queue_carried:         "\n\n📦 從上一個工作階段延續: {count} 個排隊任務 — 它們仍留在 /queue 中並會被執行。"
     tip:                   "\n✦ 提示：{tip}"
 
   restart:

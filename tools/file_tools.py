@@ -686,7 +686,14 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
     normalized = os.path.normpath(_expand_tilde(filepath))
     _err = (
         f"Refusing to write to sensitive system path: {filepath}\n"
-        "Use the terminal tool with sudo if you need to modify system files."
+        # HANDOFF_PATCH_DEC13_SENSITIVE_WRITE_HINT: the bare "Use the terminal"
+        # hint let a turn summarise the change as done while the file was never
+        # touched (dec13 harrier drop-in: write_file refused, prose still said
+        # "drop-in removed", and the turn-finalizer had to append the
+        # file-mutation verifier footer). Say it explicitly: nothing changed.
+        "NOTHING was written — do not report this file as created, modified\n"
+        "or removed. Use the terminal tool with sudo (printf | sudo tee) if you\n"
+        "need to modify system files, then confirm with ls/read_file."
     )
     for prefix in _SENSITIVE_PATH_PREFIXES:
         if resolved.startswith(prefix) or normalized.startswith(prefix):
@@ -701,8 +708,12 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
     if hermes_config and (resolved == hermes_config or normalized == hermes_config):
         return (
             f"Refusing to write to Hermes config file: {filepath}\n"
-            "Agent cannot modify security-sensitive configuration. "
-            "Edit ~/.hermes/config.yaml directly or use 'hermes config' instead."
+            # DEC09_CONFIG_GUARD_ACTIONABLE_HINT: old text said "Edit
+            # ~/.hermes/config.yaml directly" - the very action just refused.
+            "Agent cannot modify security-sensitive configuration with "
+            "write_file/patch. Use 'hermes config set <dotted.key> <value>', "
+            "then read the file back to confirm. Do not claim this file "
+            "changed without that read-back."
         )
     return None
 

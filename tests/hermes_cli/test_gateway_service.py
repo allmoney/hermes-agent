@@ -1124,12 +1124,16 @@ class TestGeneratedUnitIncludesLocalBin:
 
 
     def test_system_unit_includes_local_bin_in_path(self, monkeypatch):
+        # Explicitly opt into root: _system_service_identity refuses an
+        # auto-detected root (a safety guard covered by
+        # TestSystemServiceIdentityRootHandling), so the system unit must be
+        # generated with run_as_user="root" to exercise PATH assembly.
         monkeypatch.setattr(
             gateway_cli,
             "_build_user_local_paths",
             lambda home_path, existing: [str(home_path / ".local" / "bin")],
         )
-        unit = gateway_cli.generate_systemd_unit(system=True)
+        unit = gateway_cli.generate_systemd_unit(system=True, run_as_user="root")
         # System unit uses the resolved home dir from _system_service_identity
         assert "/.local/bin" in unit
 

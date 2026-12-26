@@ -36,6 +36,7 @@ import json
 import logging
 import re
 import shutil
+import sys
 import contextvars as _ctxvars
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -905,6 +906,36 @@ def _add_description_prompt_preview(result: Dict[str, Any], content: str) -> Non
         )
 
 
+def _dedup_gate(name: str, content: str) -> Optional[Dict[str, Any]]:
+    """HANDOFF_PATCH_NOV20_SKILL_DEDUP: content-level duplicate check before create.
+
+    Returns the router's verdict dict, or None when the check could not run.
+    FAIL-OPEN: any failure (missing script, timeout, bad JSON) returns None and
+    the create proceeds. A dedup gate that blocks legitimate work when the
+    knowledge router is down would be worse than the duplicates it prevents.
+    """
+    import subprocess
+
+    script = Path("/root/.hermes/scripts/skill-dedup-check.py")
+    if not script.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script), "--name", name, "--text", content[:4000], "--json"],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode not in (0, 2):
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except (json.JSONDecodeError, ValueError):
+        return None
+
+
 def _create_skill(name: str, content: str, category: str = None) -> Dict[str, Any]:
     """Create a new user skill with SKILL.md content."""
     # Validate name
@@ -931,6 +962,30 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
         return {
             "success": False,
             "error": f"A skill named '{name}' already exists at {existing['path']}."
+        }
+
+    # HANDOFF_PATCH_NOV20_SKILL_DEDUP: content-level duplicate gate.
+    # _find_skill() above only catches an EXACT name. A skill about the same
+    # topic under a different name sails through and the duplicate is only
+    # noticed later, after both copies exist (nov20: a second
+    # hermes-state-db-rw-guard was created next to the 8.5 KB original).
+    # Ask the knowledge router (BM25 + semantic) BEFORE mkdir.
+    # FAIL-OPEN by contract: "unchecked" (router index missing, semantic
+    # service down, timeout) must never block a legitimate create.
+    dup_gate = _dedup_gate(name, content)
+    if dup_gate and dup_gate.get("verdict") == "duplicate":
+        hits = ", ".join(
+            f"{n} ({k} {s})" for n, k, s in (dup_gate.get("flags") or [])[:4]
+        )
+        return {
+            "success": False,
+            "error": (
+                f"A skill covering the same topic already exists: {hits}. "
+                f"Patch the existing skill with skill_manage(action='patch', "
+                f"name='<existing>') instead of creating a second copy. "
+                f"If this really is a different skill, give it a distinct name."
+            ),
+            "existing_candidates": dup_gate.get("flags"),
         }
 
     # Create the skill directory

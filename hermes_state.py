@@ -991,6 +991,20 @@ def _enforce_macos_synchronous_full(conn: sqlite3.Connection) -> None:
         pass
 
 
+def _fts_trigram_disabled() -> bool:
+    """HANDOFF_PATCH_DEC20_TRIGRAM_OFF: opt-in kill switch for the trigram index.
+
+    Read on every call (cheap) so a test can flip the env var without
+    reimporting the module.
+    """
+    return str(os.environ.get("HERMES_DISABLE_FTS_TRIGRAM", "")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 def is_sqlite_wal_reset_vulnerable(
     version_info: Optional[tuple] = None,
 ) -> bool:
@@ -1486,6 +1500,14 @@ def apply_database_pragmas(
         "temp_store",
         "wal_autocheckpoint",
         "journal_size_limit",
+        # HANDOFF_PATCH_DEC20_DB_SYNCHRONOUS_KNOB: `database.synchronous`
+        # (0=OFF,1=NORMAL,2=FULL,3=EXTRA). dec20: главный поток шлюза стоял в
+        # fsync на state.db 6.9 часа (стек jbd2_log_wait_commit → ext4_sync_file
+        # → do_fsync) и держал turn-лиз — весь флот ждал за ним. В WAL-режиме
+        # synchronous=NORMAL безопасен по целостности (потеря только последних
+        # коммитов при отказе питания, не коррупция), а FULL платит fsync на
+        # каждой транзакции. Нужен операторский рычаг без правки кода.
+        "synchronous",
     ):
         raw_value = cfg_get(cfg, "database", pragma_name, default=None)
         if raw_value is None:
@@ -3321,6 +3343,15 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         self._fts_cjk_available = False
         self._fts_unavailable_warned = False
         self._conn = None
+        # NOV06_PATCH:conn-reopen-after-close:v1
+        # Set by close(). A closed SessionDB used to look perfectly usable:
+        # _conn became None and the next write raised
+        # "'NoneType' object has no attribute 'execute'" -- the line that
+        # surfaced as session_persistence_failed whenever a cron run was
+        # aborted mid-write. The flag makes "closed" an explicit state so the
+        # barriers below can refuse a use-after-close instead of dereferencing
+        # None. Kept out of __init__'s failure paths: only close() sets it.
+        self._closed = False
         # Async token accounting (see queue_token_counts). The condition
         # guards queue + writer state; it is distinct from self._lock so
         # enqueue/flush bookkeeping never contends with SQLite writes.
@@ -3692,6 +3723,49 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         except queue.Empty:
             return self._get_read_conn()
 
+    def _reopen_after_close(self) -> None:
+        """Re-open the writer connection on a SessionDB that close() released.
+
+        NOV06_PATCH:conn-reopen-after-close:v1
+
+        Why this exists: close() does ``conn, self._conn = self._conn, None``
+        and nothing ever put a connection back. Every later call then hit
+        ``self._conn.execute`` on None and died with the misleading
+        ``'NoneType' object has no attribute 'execute'`` -- the exact text
+        behind session_persistence_failed when a cron run was aborted at the
+        write boundary.
+
+        Reopening (rather than refusing) is deliberate: the abort path is a
+        lost WRITE, not a closed store. The message is the user's turn and
+        must land. A genuinely dead store still fails loudly -- the connect
+        below propagates -- so this does not mask corruption.
+
+        Read-only handles are never reopened: their whole purpose is a
+        SELECT-only attachment that must not take a write lock.
+        """
+        if self.read_only:
+            raise RuntimeError(
+                "SessionDB connection is closed (read-only handle is not "
+                "reopened)"
+            )
+        logger.warning(
+            "SessionDB was used after close() — reopening the writer "
+            "connection instead of dereferencing a None connection."
+        )
+        self._conn = _connect_tracked_db(
+            str(self.db_path),
+            check_same_thread=False,
+            timeout=1.0,
+            isolation_level=None,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._wal_active = (
+            apply_wal_with_fallback(self._conn, db_label="state.db") == "wal"
+        )
+        apply_database_pragmas(self._conn, db_label="state.db")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._fts_cjk_loaded = load_fts5_cjk_extension(self._conn)
+
     @contextmanager
     def _read_ctx(self):
         """Yield a connection for read-only statements.
@@ -3736,6 +3810,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     self._close_read_conn(conn)
             return
         with self._lock:
+            if self._conn is None:
+                # NOV06_PATCH:conn-reopen-after-close:v1
+                self._reopen_after_close()
             yield self._conn
 
     # ── Core write helper ──
@@ -3956,6 +4033,27 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         table_name: str,
         ddl: str,
     ) -> bool:
+        # HANDOFF_PATCH_DEC20_TRIGRAM_OFF: HERMES_DISABLE_FTS_TRIGRAM was
+        # mentioned in optimize_fts_index()'s docstring but never implemented.
+        # dec20 measurement: messages_fts_trigram_data = 5.7 GB of a 13.7 GB
+        # state.db (1.77M rows) and every message INSERT fires its trigger —
+        # that index is the bulk of the write amplification behind the 6.9h
+        # fsync stall. When the env flag is set the trigram table + its
+        # triggers are dropped and never recreated (CJK search falls back to
+        # LIKE; messages_fts is untouched).
+        if table_name == "messages_fts_trigram" and _fts_trigram_disabled():
+            try:
+                for _trg in (
+                    "messages_fts_trigram_insert",
+                    "messages_fts_trigram_delete",
+                    "messages_fts_trigram_update",
+                ):
+                    cursor.execute(f"DROP TRIGGER IF EXISTS {_trg}")
+                cursor.execute("DROP TABLE IF EXISTS messages_fts_trigram")
+                cursor.execute("DROP VIEW IF EXISTS messages_fts_trigram_src")
+            except sqlite3.OperationalError as exc:
+                logger.warning("trigram teardown failed: %s", exc)
+            return False
         status = self._fts_table_probe(cursor, table_name)
         if status is None:
             return False
@@ -4040,6 +4138,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         while True:
             try:
                 with self._lock:
+                    if self._conn is None:
+                        # NOV06_PATCH:conn-reopen-after-close:v1
+                        # close() released the connection. Reopen before
+                        # touching it, otherwise BEGIN IMMEDIATE raises
+                        # "'NoneType' object has no attribute 'execute'" and
+                        # the caller loses the write.
+                        self._reopen_after_close()
                     self._conn.execute("BEGIN IMMEDIATE")
                     try:
                         result = fn(self._conn)
@@ -4253,6 +4358,22 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         every append; after the in-place rebuild the same append succeeds and
         search works again.
         """
+        # NOV18_FTS_CLASS_GATE: classify the error BEFORE anything else.
+        # On 2026-11-18 a write hitting a locked/busy database on this boundary
+        # logged "state.db FTS corruption detected" at ERROR while the database
+        # was provably intact (quick_check ok, integrity ok) — the gate below
+        # (env flag, rebuild attempt, FTS enabled) ran before any class check,
+        # so ANY sqlite3.DatabaseError that reached here produced a corruption
+        # alert. Lock contention is not corruption: stay silent for it, and let
+        # _enter_fts_fail_open (which does check the class) raise the original
+        # error untouched.
+        if not self._is_fts_write_corruption_error(exc):
+            logger.debug(
+                "state.db write failed with a non-corruption DatabaseError (%s); "
+                "not treating it as FTS corruption",
+                exc,
+            )
+            return False
         # Production safety: never run a multi-gigabyte FTS rebuild inside the
         # live gateway unless explicitly enabled for a controlled maintenance
         # window. On corruption, the caller falls through to fail-open FTS
@@ -4466,6 +4587,11 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                         )
                 conn, self._conn = self._conn, None
                 self._close_connection_quietly(conn)
+            # NOV06_PATCH:conn-reopen-after-close:v1
+            # Flag the handle as closed INSIDE the lock, right after the
+            # connection is released, so "closed" is an explicit state rather
+            # than an inferred (None) one.
+            self._closed = True
 
     def __del__(self) -> None:
         """Safety net: close the connection if the caller forgot.
@@ -6652,6 +6778,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         wait_notice_interval_seconds: float = 15.0,
         should_abort=None,
         acquire_patience_s: float = 0.5,
+        reason_out: dict | None = None,
     ) -> bool:
         """Wait for a cross-process turn lease without holding a SQLite lock.
 
@@ -6672,6 +6799,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             if should_abort is not None:
                 try:
                     if should_abort():
+                        # HANDOFF_PATCH_NOV25_LEASE_DEFERRED_PROMPT: причина
+                        # возврата различима снаружи. Без неё мягкий interrupt
+                        # (новое сообщение в занятую сессию) неотличим от
+                        # реального 1800-секундного таймаута, и вызывающий
+                        # показывает пользователю ложное «отправьте заново».
+                        if reason_out is not None:
+                            reason_out["reason"] = "aborted"
                         return False
                 except Exception:
                     logger.debug(
@@ -6685,6 +6819,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     ttl_seconds=ttl_seconds,
                     patience_s=acquire_patience_s,
                 ):
+                    if reason_out is not None:
+                        reason_out["reason"] = "acquired"
                     return True
             except sqlite3.Error as exc:
                 # Long holder transactions (compression publish, large
@@ -6695,6 +6831,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             now = time.monotonic()
             remaining = deadline - now
             if remaining <= 0:
+                if reason_out is not None:
+                    reason_out["reason"] = "timeout"
                 return False
             if wait_started is None:
                 wait_started = now
@@ -6759,11 +6897,15 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         if not session_id:
             return None
         now = time.time()
-        row = self._conn.execute(
-            "SELECT holder FROM compression_locks "
-            "WHERE session_id = ? AND expires_at >= ?",
-            (session_id, now),
-        ).fetchone()
+        with self._lock:
+            # NOV06_CLOSE_RACE: read under _lock; close() nulls _conn concurrently
+            if self._conn is None:
+                return None
+            row = self._conn.execute(
+                "SELECT holder FROM compression_locks "
+                "WHERE session_id = ? AND expires_at >= ?",
+                (session_id, now),
+            ).fetchone()
         if row is None:
             return None
         return row["holder"] if isinstance(row, sqlite3.Row) else row[0]
@@ -6837,11 +6979,14 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # No-op fast path: skip the transaction when there is nothing to
         # clear. Read-only, no write lock.
         try:
-            row = self._conn.execute(
-                "SELECT last_activity_description, last_activity_provenance "
-                "FROM sessions WHERE id = ?",
-                (session_id,),
-            ).fetchone()
+            with self._lock:
+                if self._conn is None:
+                    return
+                row = self._conn.execute(
+                    "SELECT last_activity_description, last_activity_provenance "
+                    "FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
         except sqlite3.Error:
             row = None
         if row is not None:
@@ -9408,7 +9553,10 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     token_count,
                     finish_reason,
                     _scrub_surrogates(reasoning),
-                    _scrub_surrogates(reasoning_content),
+                    # NOV24_REASONING_DEDUP: reasoning_content — побайтовый дубль reasoning в
+                    # 358k строках (1.03 ГБ). Пишем его только когда он реально
+                    # отличается: чтение восстанавливает его из reasoning.
+                    _scrub_surrogates(reasoning_content) if reasoning_content != reasoning else None,
                     reasoning_details_json,
                     codex_items_json,
                     codex_message_items_json,
@@ -9818,6 +9966,26 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             platform_msg_id = (
                 msg.get("platform_message_id") or msg.get("message_id")
             )
+            # NOV14_PMID_SURVIVE_COMPACTION: the live agent history carries no
+            # platform_message_id (it lives in the DB row, not in the model
+            # context), so every compaction re-inserted user rows with pm=NULL
+            # — 44 605 archived rows lost it that way, and the pm anchor the
+            # q-spool reconciler needs pointed at nothing. Recover it from the
+            # row this one is derived from: same session, role, content.
+            # Scoped to role='user' (only those ever carry a pm) and to rows
+            # that would otherwise be NULL, so a genuine pm always wins.
+            if role == "user" and not platform_msg_id:
+                _content = msg.get("content")
+                if isinstance(_content, str) and _content:
+                    _prev = conn.execute(
+                        "SELECT platform_message_id FROM messages "
+                        "WHERE session_id = ? AND role = 'user' AND content = ? "
+                        "AND platform_message_id IS NOT NULL "
+                        "ORDER BY id DESC LIMIT 1",
+                        (session_id, _content),
+                    ).fetchone()
+                    if _prev is not None:
+                        platform_msg_id = _prev[0]
 
             api_content = msg.get("api_content")
 
@@ -9839,7 +10007,10 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     msg.get("token_count"),
                     msg.get("finish_reason"),
                     _scrub_surrogates(msg.get("reasoning")) if role == "assistant" else None,
-                    _scrub_surrogates(msg.get("reasoning_content")) if role == "assistant" else None,
+                    # nov24: не дублировать reasoning в reasoning_content.
+                    _scrub_surrogates(msg.get("reasoning_content"))
+                    if role == "assistant" and msg.get("reasoning_content") != msg.get("reasoning")
+                    else None,
                     reasoning_details_json,
                     codex_items_json,
                     codex_message_items_json,
@@ -10644,6 +10815,11 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     msg["reasoning"] = row["reasoning"]
                 if row["reasoning_content"] is not None:
                     msg["reasoning_content"] = row["reasoning_content"]
+                elif row["reasoning"]:
+                    # nov24: reasoning_content больше не дублируется на записи —
+                    # провайдерам, которые его переигрывают (DeepSeek), отдаём
+                    # reasoning. Чтение остаётся совместимым со старыми строками.
+                    msg["reasoning_content"] = row["reasoning"]
                 if row["reasoning_details"]:
                     try:
                         msg["reasoning_details"] = json.loads(row["reasoning_details"])
@@ -11280,6 +11456,125 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 (session_id, platform_message_id),
             )
             return cursor.fetchone() is not None
+
+    def has_answer_for_platform_message_id(
+        self, session_id: str, platform_message_id: str
+    ) -> bool:
+        """True only when the inbound message ALSO has an answer after it.
+
+        DEC11_ANSWER_PROOF_SETTLE: ``has_platform_message_id()`` matches any
+        row carrying the id — including the persisted *user* row, which the
+        gateway writes as soon as the message is accepted. The spool restore
+        probe used it as proof of delivery, so every restart settled the whole
+        FIFO queue as "pmid_in_transcript" before a single answer existed
+        (dec11: 8 pending tasks dropped to 0). An assistant row strictly after
+        the user row is the smallest sufficient proof of an actual reply.
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                "SELECT 1 FROM messages u "
+                "JOIN messages a ON a.session_id = u.session_id "
+                "AND a.role = 'assistant' AND a.timestamp > u.timestamp "
+                "WHERE u.session_id = ? AND u.platform_message_id = ? LIMIT 1",
+                (session_id, platform_message_id),
+            )
+            return cursor.fetchone() is not None
+
+    def has_answer_for_user_text(
+        self, session_id: str, text: str, after_ts: float = 0.0
+    ) -> bool:
+        """True when a user row with this exact text has an assistant reply after it.
+
+        DEC12: платформенный pmid не доезжает до assistant-row, поэтому
+        pmid-проба слепа и уже отвеченные элементы очереди восстанавливались
+        после каждого рестарта (один ответ уходил 4 раза). Текст вопроса —
+        стабильный ключ: элемент очереди хранит ровно тот текст, что лёг в
+        транскрипт user-строкой.
+        """
+        body = (text or "").strip()
+        if not session_id or not body:
+            return False
+        with self._lock:
+            # HANDOFF_PATCH_DEC13_ANSWER_INTERLEAVED: an assistant stop row
+            # *after* the question is not necessarily an answer *to* it. Live
+            # dec13: task «II у ключа 154» (09:44:50) was settled served by a
+            # 10:10:46 stop row that answered a different message — five user
+            # rows had landed in between. Require that no NEW user row appears
+            # between the question and the reply: then the stop row is the
+            # turn that actually served this question.
+            cursor = self._conn.execute(
+                "SELECT 1 FROM messages u "
+                "JOIN messages a ON a.session_id = u.session_id "
+                "AND a.role = 'assistant' AND a.timestamp > u.timestamp "
+                "AND a.finish_reason = 'stop' "
+                "AND length(trim(coalesce(a.content, ''))) > 0 "
+                "WHERE u.session_id = ? AND u.role = 'user' "
+                "AND u.content = ? AND u.timestamp >= ? "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM messages m WHERE m.session_id = u.session_id "
+                "  AND m.role = 'user' AND m.timestamp > u.timestamp "
+                "  AND m.timestamp < a.timestamp"
+                ") LIMIT 1",
+                (session_id, body, float(after_ts or 0.0)),
+            )
+            return cursor.fetchone() is not None
+
+    def answer_for_user_text(
+        self, session_id: str, text: str, after_ts: float = 0.0
+    ) -> str | None:
+        """Reply body for an exact user question, or None (DEC13 garbage gate).
+
+        HANDOFF_PATCH_DEC13_GARBAGE_SETTLE: спул обязан видеть тело ответа:
+        булев проба не отличает прозу от мусора.
+
+        Same match as :meth:`has_answer_for_user_text`, but returns the text so
+        the queue can refuse to settle a task on a garbage turn. Live dec13:
+        a 10 333-char Chinese/Russian word salad (HTTP 200) closed five queued
+        tasks as «answered»; a boolean probe cannot tell that apart from real
+        prose, the body can.
+        """
+        body = (text or "").strip()
+        if not session_id or not body:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT a.content FROM messages u "
+                "JOIN messages a ON a.session_id = u.session_id "
+                "AND a.role = 'assistant' AND a.timestamp > u.timestamp "
+                "AND a.finish_reason = 'stop' "
+                "AND length(trim(coalesce(a.content, ''))) > 0 "
+                "WHERE u.session_id = ? AND u.role = 'user' "
+                "AND u.content = ? AND u.timestamp >= ? "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM messages m WHERE m.session_id = u.session_id "
+                "  AND m.role = 'user' AND m.timestamp > u.timestamp "
+                "  AND m.timestamp < a.timestamp"
+                ") ORDER BY a.timestamp ASC LIMIT 1",
+                (session_id, body, float(after_ts or 0.0)),
+            ).fetchone()
+        return str(row[0]) if row and row[0] else None
+
+    def last_message_role(self, session_id: str) -> tuple[str | None, float]:
+        """Role and timestamp of the newest transcript row (DEC12).
+
+        Платформенный pmid не доезжает до assistant-row (0 из 6177 на dec12),
+        поэтому ``has_answer_for_platform_message_id`` слеп. Инвариант сессии:
+        если последняя строка — ``assistant`` и она позже создания элемента
+        очереди, ответ на этот элемент уже доставлен; новый вопрос пользователя
+        сделал бы последней строкой ``user``.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT role, timestamp FROM messages "
+                "WHERE session_id = ? ORDER BY timestamp DESC, id DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        if not row:
+            return None, 0.0
+        try:
+            return str(row[0]), float(row[1] or 0.0)
+        except (TypeError, ValueError):
+            return str(row[0]), 0.0
 
     # OCT15_PMID_STAMP: the agent flush (_flush_messages_to_session_db) writes
     # the user row WITHOUT platform_message_id — only the gateway path stamps it
@@ -13094,11 +13389,14 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         no handoff record.
         """
         try:
-            cur = self._conn.execute(
-                "SELECT handoff_state, handoff_platform, handoff_error "
-                "FROM sessions WHERE id = ?",
-                (session_id,),
-            )
+            with self._lock:
+                if self._conn is None:
+                    return None
+                cur = self._conn.execute(
+                    "SELECT handoff_state, handoff_platform, handoff_error "
+                    "FROM sessions WHERE id = ?",
+                    (session_id,),
+                )
             row = cur.fetchone()
             if not row:
                 return None
@@ -13116,15 +13414,18 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         Used by the gateway's handoff watcher.
         """
         try:
-            cur = self._conn.execute(
-                "SELECT s.*, "
-                "COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved "
-                "FROM sessions s "
-                "LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
-                "WHERE s.handoff_state = 'pending' "
-                "ORDER BY s.started_at ASC"
-            )
-            return [self._session_row_dict(r) for r in cur.fetchall()]
+            with self._lock:
+                if self._conn is None:
+                    return []
+                cur = self._conn.execute(
+                    "SELECT s.*, "
+                    "COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved "
+                    "FROM sessions s "
+                    "LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
+                    "WHERE s.handoff_state = 'pending' "
+                    "ORDER BY s.started_at ASC"
+                )
+                return [self._session_row_dict(r) for r in cur.fetchall()]
         except Exception:
             return []
 

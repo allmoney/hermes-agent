@@ -238,6 +238,7 @@ gateway:
     title_rejected:        "\n⚠️ Назву відхилено: {error}"
     title_error_untitled:  "\n⚠️ {error} — сесію запущено без назви."
     title_empty_untitled:  "\n⚠️ Після очищення назва порожня — сесію запущено без назви."
+    queue_carried:         "\n\n📦 Перенесено з попередньої сесії: {count} завдань у черзі — вони залишилися в /queue і будуть виконані."
     tip:                   "\n✦ Порада: {tip}"
 
   restart:

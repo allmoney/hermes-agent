@@ -801,6 +801,23 @@ def detect_project_facts(root: Path) -> ProjectFacts:
         verify.extend(f"{js_pm} run {name}" for name in _VERIFY_TARGETS if name in scripts)
     if (root / "pytest.ini").is_file() or "[tool.pytest" in _read_small(root / "pyproject.toml"):
         verify.append("pytest")
+    elif not any(cmd == "pytest" for cmd in verify):
+        # oct23: Python projects without pytest.ini / [tool.pytest] (e.g. a
+        # scripts/ dir with 100+ test_*.py and a tests/ subdir) still run
+        # `pytest` as their canonical verification. Without this,
+        # classify_verification_command never matches a real pytest run, so
+        # the evidence ledger stays unverified/stale and the verify-on-stop
+        # nudge loops forever (the "124 passed, 122 skipped" false-positive).
+        try:
+            has_tests = (
+                (root / "tests").is_dir()
+                or any(root.glob("test_*.py"))
+                or any(root.glob("tests/test_*.py"))
+            )
+        except OSError:
+            has_tests = False
+        if has_tests:
+            verify.append("pytest")
     makefile = _read_small(root / "Makefile")
     if makefile:
         verify.extend(

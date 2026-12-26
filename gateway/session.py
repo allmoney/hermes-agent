@@ -218,6 +218,12 @@ class SessionSource:
     # deliberately excluded from ``to_dict``/``from_dict`` so a peer can never
     # forge it across the wire or have it restored from persistence.
     delivered_via_upstream_relay: bool = False
+    # HANDOFF_PATCH_OCT06_REPLAY_LANE_FLAG: wire-invisible lane signal, set by
+    # gateway/run.py when a startup-restore / queued-retry replay event enters
+    # the main delivery path. Declared (not setattr) so it survives
+    # dataclasses.replace() and reaches the stream-consumer config; excluded
+    # from to_dict/from_dict so it never crosses the wire or persistence.
+    autonomous_replay_lane: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # D-Q2.5 dual-field reconciliation: `scope_id` is canonical, `guild_id`
@@ -3869,6 +3875,15 @@ class SessionStore:
         table-existence checks internally. Returns ``True`` when at least
         one index was rebuilt.
         """
+        # Never repair a multi-gigabyte FTS index from a live gateway by
+        # default. The write path uses the canonical-table fail-open route;
+        # offline maintenance must perform the rebuild on a verified copy.
+        if os.environ.get("HERMES_ALLOW_LIVE_FTS_REBUILD", "0") != "1":
+            logger.error(
+                "Session DB FTS corruption detected; live search rebuild is "
+                "disabled; falling back to LIKE/offline repair"
+            )
+            return False
         if self._fts_rebuild_attempted:
             return False
         self._fts_rebuild_attempted = True
@@ -3916,6 +3931,28 @@ class SessionStore:
             )
         except Exception:
             logger.debug("has_platform_message_id lookup failed", exc_info=True)
+            return False
+
+    def stamp_platform_message_id(
+        self, session_id: str, platform_message_id: str, content: str | None = None
+    ) -> bool:
+        """Stamp platform_message_id onto the newest user row of the session.
+
+        OCT15_PMID_STAMP: when the agent persists the transcript itself
+        (agent_persisted=True -> skip_db=True) the gateway's stamping path is
+        skipped, so platform_message_id stayed NULL and the dedupe guard never
+        matched — a re-injected turn became a brand-new task ("#third lap").
+        This UPDATEs an existing row (never INSERTs), so it cannot reintroduce
+        the duplicate-write bug (#860). No-op without a DB.
+        """
+        if not self._db:
+            return False
+        try:
+            return self._db.stamp_platform_message_id(
+                session_id, platform_message_id, content
+            )
+        except Exception:
+            logger.debug("stamp_platform_message_id failed", exc_info=True)
             return False
 
     def rewrite_transcript(

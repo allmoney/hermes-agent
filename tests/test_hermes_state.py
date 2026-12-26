@@ -827,6 +827,21 @@ class TestFTS5Search:
         for conn in traced_connections:
             conn.set_trace_callback(statements.append)
 
+        # Under WAL, _read_ctx checks connections out of a bounded pool and
+        # opens fresh ones on a miss — statements can land on connections the
+        # test never sees. Trace at the open seam so EVERY read connection
+        # (pooled reuse keeps its callback) is covered.
+        _orig_get_read_conn = db._get_read_conn
+
+        def _traced_get_read_conn():
+            conn = _orig_get_read_conn()
+            if conn is not None:
+                conn.set_trace_callback(statements.append)
+                traced_connections.append(conn)
+            return conn
+
+        db._get_read_conn = _traced_get_read_conn
+
         def context_query_count():
             normalized = (" ".join(sql.upper().split()) for sql in statements)
             return sum("WITH TARGET AS (" in sql for sql in normalized)
@@ -2703,17 +2718,24 @@ class TestVacuum:
 
 class TestOptimizeFts:
     def test_optimize_returns_index_count(self, db):
-        """A fresh DB has both FTS indexes; optimize merges both."""
+        """A fresh DB has both FTS indexes; optimize merges both.
+
+        HANDOFF_PATCH_DEC20_TRIGRAM_OFF: with HERMES_DISABLE_FTS_TRIGRAM=1 the
+        trigram table is never created, so the fresh DB has one index.
+        """
+        from hermes_state import _fts_trigram_disabled
+
+        expected = 1 if _fts_trigram_disabled() else 2
         db.create_session(session_id="s1", source="cli")
         db.append_message(session_id="s1", role="user", content="hello world")
         statements = []
         db._conn.set_trace_callback(statements.append)
         try:
-            assert db.optimize_fts() == 2
+            assert db.optimize_fts() == expected
         finally:
             db._conn.set_trace_callback(None)
         optimize_sql = [sql for sql in statements if "'optimize'" in sql]
-        assert len(optimize_sql) == 2
+        assert len(optimize_sql) == expected
         assert not any("'merge'" in sql for sql in optimize_sql)
 
 
@@ -2733,7 +2755,10 @@ class TestOptimizeFts:
         # At least one merge command per present FTS index, and never more
         # than the per-pass command cap per index.
         present = [t for t in db._FTS_TABLES if db._fts_table_exists(t)]
-        assert len(present) >= 2  # messages_fts + trigram on a fresh DB
+        # HANDOFF_PATCH_DEC20_TRIGRAM_OFF: trigram is skipped when the flag is on.
+        from hermes_state import _fts_trigram_disabled
+
+        assert len(present) >= (1 if _fts_trigram_disabled() else 2)
         merge_sql = [sql for sql in statements if "VALUES('merge', 37)" in sql]
         assert len(merge_sql) == executed
         assert len(present) <= executed <= (

@@ -248,12 +248,41 @@ def _exit_status_is_attributable(
     if any(segment.following_operator == "&" for segment in segments):
         return False
 
+    # Strip trailing echo/printf REPORTERS before computing the sequence. Shape:
+    # `pytest -q > log 2>&1; echo "RC=$?"`. This cannot mask a failure — `$?` is
+    # expanded before the echo runs, and the operator is `;`, not `||`/`|`. Only
+    # a pure suffix counts; `pytest; echo x; ls` still hits the plain rule.
+    work = list(segments)
+    if len(work) > 1:
+        tail_start = len(work)
+        while tail_start > 1 and work[tail_start - 1].tokens and work[
+            tail_start - 1
+        ].tokens[0] in {"echo", "printf"}:
+            tail_start -= 1
+        if tail_start < len(work) and all(
+            work[i].following_operator == ";" for i in range(tail_start - 1, len(work) - 1)
+        ):
+            # A trailing reporter only reports `$?` — the status of the command
+            # right before it. That is evidence ONLY for a single, unpiped
+            # command: `pytest | tail; echo rc` reports tail's status, not the
+            # suite's. So refuse when the work run itself ends in a pipe.
+            work_before = work[:tail_start]
+            if len(work_before) == 1 or not any(
+                seg.following_operator in {"|", "||", "&"} for seg in work_before[:-1]
+            ):
+                work = work_before
+                # The reporter carries `$?`, so `&&`-chaining rules do not apply
+                # to it — but a non-zero status is still not a pass.
+                if int(exit_code) != 0:
+                    return False
+
     sequence_start = 0
-    for index, segment in enumerate(segments[:-1]):
+    for index, segment in enumerate(work[:-1]):
         if segment.following_operator == ";":
             sequence_start = index + 1
-    if match_index < sequence_start:
+    if match_index >= len(work) or match_index < sequence_start:
         return False
+    segments = work
 
     sequence = segments[sequence_start:]
     operators = [segment.following_operator for segment in sequence[:-1]]
@@ -310,7 +339,44 @@ def _strip_command_prefix(tokens: list[str]) -> list[str]:
         remaining = remaining[1:]
     while remaining and remaining[0] in {"command", "time", "noglob"}:
         remaining = remaining[1:]
-    return remaining
+    return _strip_shell_redirections(remaining)
+
+
+def _strip_shell_redirections(tokens: list[str]) -> list[str]:
+    """Drop redirection operators and their targets from a segment's tokens.
+
+    nov15: `pytest -q > /tmp/run.log 2>&1` did not classify as verification,
+    because the redirect stayed in the token list (`['pytest','-q','>',path]`)
+    and the needle `['pytest']` prefix-matched fine but `trailing_args` carried
+    the redirect — and for `git archive ... ; echo rc` the *following* segment
+    broke attribution. The practical effect was perverse: the honest way to run
+    a suite (capture the log, read the real rc from a file) was the one shape
+    that could never become evidence, so a demonstrably green tree kept asking
+    to be proven again. Strip redirects, keep everything else.
+
+    Handles `>`, `>>`, `<`, `2>`, `2>>`, `&>`, `&>>`, and the fused forms
+    (`>/path`, `2>&1`, `&>file`) that bash accepts without a space.
+    """
+    if not tokens:
+        return tokens
+    out: list[str] = []
+    skip_next = False
+    for token in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        # Pure operator: the target is the following token.
+        if token in {">", ">>", "<", "<<", "2>", "2>>", "&>", "&>>", "1>", "1>>"}:
+            skip_next = True
+            continue
+        # Fused redirect WITH a file target: `>/tmp/x`, `>>log`, `2>/dev/null`.
+        # A bare fd-dup (`2>&1`, `1>&2`) is KEPT: dropping it made
+        # `pytest -q 2>&1 | tail -3` look unpiped, which would let a pipe tail
+        # prove a pass on the shell's rc — re-opening the oct24 masking hole.
+        if re.match(r"^\d?>>?[^&]", token):
+            continue
+        out.append(token)
+    return out
 
 
 def _equivalent_needles(needle: list[str]) -> list[list[str]]:
@@ -784,6 +850,60 @@ def _path_version(raw: str) -> str | None:
         return None
 
 
+# ─── nov15: committed changes are not pending work ───────────────────────────
+# NOV15_COMMITTED_EDIT_NOT_STALE
+# A workspace row marks the session's last edit time, and ANY later edit flips
+# the verdict to 'stale' — even when that edit was committed minutes ago and the
+# working tree is clean for the path. Consequence measured nov15: a file already
+# in HEAD kept demanding a re-run, and a label that cries wolf gets ignored —
+# the exact failure mode that made `drift rc=2` useless (8 false positives of 8).
+#
+# The verdict must answer "is the WORK verified", not "was the FILE touched".
+# A path whose content on disk equals its content in HEAD carries no pending
+# change, so it cannot invalidate evidence by mere mtime.
+_COMMITTED_CACHE: dict[tuple[str, str], bool] = {}
+
+
+def _path_matches_head(path_raw: str, root: str) -> bool:
+    """True when the file content is byte-identical to HEAD.
+
+    Fails closed (False) on every uncertainty: no repo, no commit for the path,
+    git missing, command error. Untracked counts as not-committed, because an
+    untracked file genuinely is pending work.
+
+    Deliberately NOT cached: the answer depends on the working tree, which moves
+    between calls. A cache keyed on (path, root) served a stale `True` for a file
+    edited after the first query — caught by negative control, not by review.
+    """
+    import subprocess
+
+    verdict = False
+    try:
+        resolved = os.path.realpath(path_raw)
+        repo = subprocess.run(
+            ["git", "-C", os.path.dirname(resolved) or root, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if repo.returncode == 0 and repo.stdout.strip():
+            top = repo.stdout.strip()
+            rel = os.path.relpath(resolved, top)
+            # `git cat-file -e HEAD:<path>` proves the path exists in HEAD;
+            # `git diff --quiet HEAD -- <path>` proves the WORKING content equals it.
+            diff = subprocess.run(
+                ["git", "-C", top, "diff", "--quiet", "HEAD", "--", rel],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            tracked = subprocess.run(
+                ["git", "-C", top, "cat-file", "-e", f"HEAD:{rel}"],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            verdict = diff.returncode == 0 and tracked.returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        verdict = False
+    return verdict
+
+
+
 def _insert_evidence(evidence: VerificationEvidence) -> dict[str, Any]:
     """Insert a classified evidence row and repoint the workspace state."""
     created_at = _utc_now()
@@ -989,6 +1109,19 @@ def verification_status(
     except (TypeError, ValueError):
         changed_paths = []
 
+    # HANDOFF_PATCH_NOV16_PENDING_PATHS
+    # nov16: "touched" is not "pending".  A path the session edited and then
+    # reverted (``git checkout`` / a manual undo) is byte-identical to HEAD
+    # again, so there is nothing left to re-run for it -- yet it stayed in
+    # ``changed_paths`` forever and made the marker look like it keyed on the
+    # fact of touching rather than on content.  ``_path_matches_head`` already
+    # decides the verdict by content; expose that split so callers can tell a
+    # reverted file from real pending work.
+    pending_paths = [
+        p for p in changed_paths
+        if not (isinstance(p, str) and _path_matches_head(p, root))
+    ]
+
     if event is None:
         return {
             "status": "unverified",
@@ -996,11 +1129,17 @@ def verification_status(
             "root": root,
             "session_id": sid,
             "changed_paths": changed_paths,
+            "pending_paths": pending_paths,
         }
 
     evidence = dict(event)
     if state["last_edit_at"] and state["last_edit_at"] > evidence["created_at"]:
-        status = "stale"
+        # nov15: a newer EDIT time does not invalidate evidence by itself. If
+        # every path that edit touched is byte-identical to HEAD, the work the
+        # evidence proved is still the work on disk — there is nothing pending
+        # to re-run. Anything uncommitted (or unknown) keeps the old verdict.
+        pending = pending_paths
+        status = "stale" if pending else evidence["status"]
     else:
         status = evidence["status"]
     if status == "passed":
@@ -1019,6 +1158,7 @@ def verification_status(
         "root": root,
         "session_id": sid,
         "changed_paths": changed_paths,
+        "pending_paths": pending_paths,
         # oct25: expose the snapshot the passing evidence actually bound to, so
         # callers can tell WHICH paths this run proved instead of trusting the
         # row's status to mean "this workspace is verified".

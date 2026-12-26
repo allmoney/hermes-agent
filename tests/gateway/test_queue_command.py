@@ -133,6 +133,27 @@ async def test_queue_preserves_reply_context():
     assert queued.reply_to_text == "the original message"
     assert queued.reply_to_author_id == "a1"
     assert queued.reply_to_author_name == "alice"
+    assert queued.metadata["queue_reply_anchor"] == "q-reply"
+
+
+@pytest.mark.asyncio
+async def test_queue_persists_quoted_message_context(monkeypatch, tmp_path):
+    """Durable /queue data keeps quote context separately from its anchor."""
+    from gateway import queued_prompt_spool as spool
+    monkeypatch.setattr(spool, "_path", lambda: tmp_path / "queued.json")
+    runner, adapter = _make_runner(_session_entry())
+    sk = _running(runner)
+    event = MessageEvent(
+        text="/queue continue it", source=_make_source(), message_id="task-9",
+        reply_to_message_id="quoted-8", reply_to_text="Original task context",
+        reply_to_author_id="author-1", reply_to_author_name="Alice",
+    )
+    await runner._handle_message(event)
+    item = spool.pending()[0]
+    assert item["metadata"]["queue_reply_anchor"] == "task-9"
+    assert item["metadata"]["quoted_message_id"] == "quoted-8"
+    assert item["metadata"]["quoted_message_text"] == "Original task context"
+    assert item["metadata"]["quoted_author_name"] == "Alice"
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -40,6 +40,14 @@ from agent.secret_scope import UnscopedSecretError as _UnscopedSecretError
 from agent.secret_scope import get_secret as _scoped_get_secret
 
 
+# HANDOFF_PATCH_SEP20_HA_LAN_ENDPOINT: HA moved to a LAN address (https://192.168.1.52:8123) whose TLS
+# certificate (CN=smartsirius.duckdns.org) is expired, so this client skips
+# certificate verification by default. Set HASS_SSL_VERIFY=1 in the profile
+# .env (and reload the gateway) once a valid certificate is in place.
+def _hass_ssl():
+    return os.environ.get("HASS_SSL_VERIFY", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _get_scoped_secret(name, default=None):
     """Scope-aware credential read with the default-profile startup fallback.
 
@@ -141,7 +149,8 @@ class HomeAssistantAdapter(BasePlatformAdapter):
 
             # Dedicated REST session for send() calls
             self._rest_session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=30)
+                connector=aiohttp.TCPConnector(ssl=_hass_ssl()),
+                timeout=aiohttp.ClientTimeout(total=30),
             )
 
             # Warn if no event filters are configured
@@ -169,9 +178,10 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         ws_url = f"{ws_url}/api/websocket"
 
         self._session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=30)
+            connector=aiohttp.TCPConnector(ssl=_hass_ssl()),
+            timeout=aiohttp.ClientTimeout(total=30),
         )
-        self._ws = await self._session.ws_connect(ws_url, heartbeat=30, timeout=30)
+        self._ws = await self._session.ws_connect(ws_url, heartbeat=30, timeout=30, ssl=_hass_ssl())
 
         # Step 1: Receive auth_required
         msg = await self._ws.receive_json()
@@ -445,7 +455,7 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                         body = await resp.text()
                         return SendResult(success=False, error=f"HTTP {resp.status}: {body}")
             else:
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_hass_ssl())) as session:
                     async with session.post(
                         url,
                         headers=headers,
@@ -530,7 +540,8 @@ async def _standalone_send(
 
     try:
         async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=30)
+            connector=aiohttp.TCPConnector(ssl=_hass_ssl()),
+            timeout=aiohttp.ClientTimeout(total=30),
         ) as session:
             async with session.post(url, headers=headers, json=payload) as resp:
                 if resp.status not in {200, 201}:

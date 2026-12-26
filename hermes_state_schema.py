@@ -10,6 +10,7 @@ module-level constants live in hermes_state_common.
 
 import logging
 import json
+import os
 import sqlite3
 from typing import Dict, Optional
 
@@ -80,6 +81,28 @@ def schema_read_probe_statements() -> tuple:
             for table, cols in sorted(tables.items())
         )
     return _READ_PROBE_STATEMENTS
+
+
+
+_FTS_TRIGRAM_TRIGGERS = (
+    "messages_fts_trigram_insert",
+    "messages_fts_trigram_delete",
+    "messages_fts_trigram_update",
+)
+
+
+def _fts_trigram_disabled() -> bool:
+    """Mirror of hermes_state._fts_trigram_disabled().
+
+    The schema layer must not import hermes_state (import cycle), so the env
+    var is read here directly. Read on every call (cheap) so tests can flip it.
+    """
+    return str(os.environ.get("HERMES_DISABLE_FTS_TRIGRAM", "")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 class SessionSchemaMixin:
@@ -155,6 +178,21 @@ class SessionSchemaMixin:
         ).fetchone()
         return int(row[0] if not isinstance(row, sqlite3.Row) else row[0])
 
+
+    def _fts_triggers_need_repair(self, cursor: sqlite3.Cursor) -> bool:
+        """Trigger-count check that knows about the trigram kill switch.
+
+        With HERMES_DISABLE_FTS_TRIGRAM=1 _ensure_fts_schema drops the three
+        trigram triggers on purpose, so ``count < len(_FTS_TRIGGERS)`` was
+        true on every open and every SessionDB() init ran a full
+        messages_fts rebuild inside _init_schema — minutes holding the write
+        lock, i.e. "database is locked" for the whole gateway. Expect only
+        the base triggers while the index is disabled.
+        """
+        expected = len(_FTS_TRIGGERS)
+        if _fts_trigram_disabled():
+            expected -= len(_FTS_TRIGRAM_TRIGGERS)
+        return self._fts_trigger_count(cursor) < expected
 
     @staticmethod
     def _fts_update_trigger_needs_narrowing(sql: Optional[str]) -> bool:
@@ -1243,9 +1281,7 @@ class SessionSchemaMixin:
                     self._trigram_available = False
                     self._fts_cjk_available = False
             elif legacy_fts:
-                triggers_need_repair = (
-                    self._fts_trigger_count(cursor) < len(_FTS_TRIGGERS)
-                )
+                triggers_need_repair = self._fts_triggers_need_repair(cursor)
                 self._fts_enabled = self._ensure_fts_schema(
                     cursor, "messages_fts", LEGACY_FTS_SQL
                 )
@@ -1259,9 +1295,7 @@ class SessionSchemaMixin:
                             cursor, include_trigram=trigram_enabled
                         )
             else:
-                triggers_need_repair = (
-                    self._fts_trigger_count(cursor) < len(_FTS_TRIGGERS)
-                )
+                triggers_need_repair = self._fts_triggers_need_repair(cursor)
                 self._fts_enabled = self._ensure_fts_schema(
                     cursor, "messages_fts", FTS_SQL
                 )

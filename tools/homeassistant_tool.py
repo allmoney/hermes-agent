@@ -13,10 +13,19 @@ The HA instance URL is read from ``HASS_URL`` (default: http://homeassistant.loc
 import asyncio
 import json
 import logging
+import os
 import re
 from typing import Any, Dict, Optional
 
 from agent.secret_scope import get_secret
+
+
+# HANDOFF_PATCH_SEP20_HA_LAN_ENDPOINT: HA moved to a LAN address (https://192.168.1.52:8123) whose TLS
+# certificate (CN=smartsirius.duckdns.org) is expired, so this client skips
+# certificate verification by default. Set HASS_SSL_VERIFY=1 in the profile
+# .env (and reload the gateway) once a valid certificate is in place.
+def _hass_ssl():
+    return os.environ.get("HASS_SSL_VERIFY", "0").strip().lower() in ("1", "true", "yes", "on")
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +121,7 @@ async def _async_list_entities(
 
     hass_url, hass_token = _get_config()
     url = f"{hass_url}/api/states"
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_hass_ssl())) as session:
         async with session.get(url, headers=_get_headers(hass_token), timeout=aiohttp.ClientTimeout(total=15)) as resp:
             resp.raise_for_status()
             states = await resp.json()
@@ -126,7 +135,7 @@ async def _async_get_state(entity_id: str) -> Dict[str, Any]:
 
     hass_url, hass_token = _get_config()
     url = f"{hass_url}/api/states/{entity_id}"
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_hass_ssl())) as session:
         async with session.get(url, headers=_get_headers(hass_token), timeout=aiohttp.ClientTimeout(total=10)) as resp:
             resp.raise_for_status()
             data = await resp.json()
@@ -188,7 +197,7 @@ async def _async_call_service(
     url = f"{hass_url}/api/services/{domain}/{service}"
     payload = _build_service_payload(entity_id, data)
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_hass_ssl())) as session:
         async with session.post(
             url,
             headers=_get_headers(hass_token),
@@ -300,7 +309,7 @@ async def _async_list_services(domain: Optional[str] = None) -> Dict[str, Any]:
     hass_url, hass_token = _get_config()
     url = f"{hass_url}/api/services"
     headers = {"Authorization": f"Bearer {hass_token}", "Content-Type": "application/json"}
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_hass_ssl())) as session:
         async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
             resp.raise_for_status()
             services = await resp.json()

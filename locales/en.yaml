@@ -253,6 +253,7 @@ gateway:
     title_rejected:        "\n⚠️ Title rejected: {error}"
     title_error_untitled:  "\n⚠️ {error} — session started untitled."
     title_empty_untitled:  "\n⚠️ Title is empty after cleanup — session started untitled."
+    queue_carried:         "\n\n📦 Carried over from the previous session: {count} queued task(s) — they stay in /queue and will still be run."
     tip:                   "\n✦ Tip: {tip}"
 
   restart:

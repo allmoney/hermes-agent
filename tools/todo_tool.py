@@ -2,6 +2,11 @@
 """
 Todo Tool Module - Planning & Task Management
 
+EXTERNAL_WAIT_STATE_SEP22 — explicit ``waiting_external`` task status with
+required reason/unblock_condition, plus the live-write ``external_wait_receipt``
+nonce consumed by agent/external_action_wait.py. A wait is never inferred from
+prose and never counts as completion.
+
 Provides an in-memory task list the agent uses to decompose complex tasks,
 track progress, and maintain focus across long conversations. The state
 lives on the AIAgent instance (one per session) and is re-injected into
@@ -19,7 +24,7 @@ from typing import Dict, Any, List, Optional
 
 
 # Valid status values for todo items
-VALID_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
+VALID_STATUSES = {"pending", "in_progress", "completed", "cancelled", "waiting_external"}
 
 # Bounds on persisted todo state. The todo list is a planning aid the model
 # re-reads after every context-compression event (see format_for_injection),
@@ -55,6 +60,8 @@ class TodoStore:
 
     def __init__(self):
         self._items: List[Dict[str, str]] = []
+        # Live tool authority only; never reconstructed by history hydration.
+        self._external_wait_receipt = None
 
     def write(self, todos: List[Dict[str, Any]], merge: bool = False) -> List[Dict[str, str]]:
         """
@@ -65,6 +72,9 @@ class TodoStore:
             merge: if False, replace the entire list. If True, update
                    existing items by id and append new ones.
         """
+        # Any write invalidates the prior receipt: it described an older
+        # snapshot. A qualifying write below issues a fresh nonce.
+        self._external_wait_receipt = None
         if not merge:
             # Replace mode: new list entirely
             self._items = self._normalize_order(
@@ -86,6 +96,10 @@ class TodoStore:
                         status = str(t["status"]).strip().lower()
                         if status in VALID_STATUSES:
                             existing[item_id]["status"] = status
+                    for field in ("reason", "unblock_condition"):
+                        if field in t:
+                            existing[item_id][field] = t[field]
+                    existing[item_id] = self._validate(existing[item_id])
                 else:
                     # New item -- validate fully and append to end
                     validated = self._validate(t)
@@ -131,13 +145,14 @@ class TodoStore:
             "in_progress": "[>]",
             "pending": "[ ]",
             "cancelled": "[~]",
+            "waiting_external": "[wait]",
         }
 
         # Only inject pending/in_progress items — completed/cancelled ones
         # cause the model to re-do finished work after compression.
         active_items = [
             item for item in self._items
-            if item["status"] in {"pending", "in_progress"}
+            if item["status"] in {"pending", "in_progress", "waiting_external"}
         ]
         if not active_items:
             return None
@@ -146,6 +161,8 @@ class TodoStore:
         for item in active_items:
             marker = markers.get(item["status"], "[?]")
             lines.append(f"- {marker} {item['id']}. {item['content']} ({item['status']})")
+            if item["status"] == "waiting_external":
+                lines.append(f"  Reason: {item['reason']}; unblock: {item['unblock_condition']}")
 
         return "\n".join(lines)
 
@@ -187,7 +204,15 @@ class TodoStore:
         if status not in VALID_STATUSES:
             status = "pending"
 
-        return {"id": item_id, "content": content, "status": status}
+        result = {"id": item_id, "content": content, "status": status}
+        if status == "waiting_external":
+            for field in ("reason", "unblock_condition"):
+                value = item.get(field)
+                if not isinstance(value, str) or not value.strip() or len(value) > 2000:
+                    # Incomplete waits remain actionable, never silently disappear.
+                    return {"id": item_id, "content": content, "status": "pending"}
+                result[field] = value.strip()
+        return result
 
     @staticmethod
     def _dedupe_by_id(todos: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -268,7 +293,7 @@ def todo_tool(
     completed = sum(1 for i in items if i["status"] == "completed")
     cancelled = sum(1 for i in items if i["status"] == "cancelled")
 
-    return json.dumps({
+    result = {
         "todos": items,
         "summary": {
             "total": len(items),
@@ -277,7 +302,16 @@ def todo_tool(
             "completed": completed,
             "cancelled": cancelled,
         },
-    }, ensure_ascii=False)
+    }
+    waiting = sum(1 for i in items if i["status"] == "waiting_external")
+    if waiting:
+        result["summary"]["waiting_external"] = waiting
+    if todos is not None and waiting and not pending and not in_progress:
+        import uuid
+        receipt = uuid.uuid4().hex
+        store._external_wait_receipt = receipt
+        result["external_wait_receipt"] = receipt
+    return json.dumps(result, ensure_ascii=False)
 
 
 def check_todo_requirements() -> bool:
@@ -302,7 +336,10 @@ TODO_SCHEMA = {
         "- merge=false (default): replace the entire list with a fresh plan\n"
         "- merge=true: update existing items by id, add any new ones\n\n"
         "Each item: {id: string, content: string, "
-        "status: pending|in_progress|completed|cancelled}\n"
+        "status: pending|in_progress|completed|cancelled|waiting_external}\n"
+        "Use waiting_external only when an external action is required; provide explicit "
+        "reason and unblock_condition fields. Keep independent actionable work pending. "
+        "Waiting is not completion and never substitutes for required verification.\n"
         "List order is priority. Only ONE item in_progress at a time.\n"
         "Mark items completed immediately when done. If something fails, "
         "cancel it and add a revised item.\n\n"
@@ -327,9 +364,11 @@ TODO_SCHEMA = {
                         },
                         "status": {
                             "type": "string",
-                            "enum": ["pending", "in_progress", "completed", "cancelled"],
+                            "enum": ["pending", "in_progress", "completed", "cancelled", "waiting_external"],
                             "description": "Current status"
-                        }
+                        },
+                        "reason": {"type": "string", "description": "Required for waiting_external: why execution cannot proceed", "maxLength": 2000},
+                        "unblock_condition": {"type": "string", "description": "Required for waiting_external: concrete external event needed", "maxLength": 2000}
                     },
                     "required": ["id", "content", "status"]
                 }

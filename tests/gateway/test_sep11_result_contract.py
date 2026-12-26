@@ -253,6 +253,15 @@ def test_queued_streaming_uses_durable_item_anchor():
     assert "event_message_id=next_message_id" in src[start:]
 
 
+def test_queued_recursive_source_is_rebased_to_item_anchor():
+    src = (REPO / "gateway" / "run.py").read_text()
+    marker = "# Queued turns share a session with the outer turn"
+    start = src.index(marker)
+    block = src[start:start + 800]
+    assert "dataclasses.replace(" in block
+    assert "message_id=str(next_message_id)" in block
+
+
 def test_queued_delivery_args_cannot_be_overwritten_by_legacy_item_route():
     runner = object.__new__(GatewayRunner)
     source = SessionSource.from_dict({

@@ -3199,6 +3199,22 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                 summary_kwargs["extra_body"] = summary_extra_body
 
             if agent.api_mode == "anthropic_messages":
+                # DEC24: iteration-limit summary is a NON-STREAMING call on a
+                # shared client whose pool client is built with read=None (SSE).
+                # Without an explicit per-call timeout a hung pool response
+                # blocks this thread forever while the durable-turn lease
+                # refresher keeps renewing the turn lease (TTL 300 s), so the
+                # session wedges: every later turn waits in
+                # acquire_session_turn_lease and gets "Transient agent
+                # failure". Observed live dec23: Wedged-turn stack dump stuck
+                # in summary_client.chat.completions.create, 1798 s of
+                # downstream wait. Mirror the main-loop knob: provider
+                # request_timeout_seconds, floored at 300 s so it can never be
+                # armed to "off" by an absent config.
+                _summary_timeout = (
+                    get_provider_request_timeout(agent.provider, agent.model)
+                    or 300.0
+                )
                 _tsum = agent._get_transport()
                 _ant_kw = _tsum.build_kwargs(
                     model=agent.model,
@@ -3213,18 +3229,31 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                 _ant_kw = _merge_nous_portal_messages_extra_body(agent, _ant_kw)
                 summary_response = _managed_summary_call(
                     _ant_kw,
-                    agent._anthropic_messages_create,
+                    lambda request: agent._anthropic_messages_create(
+                        {**request, "timeout": _summary_timeout}
+                    ),
                     retry_count=0,
                 )
                 _summary_result = _tsum.normalize_response(summary_response, strip_tool_prefix=agent._is_anthropic_oauth)
                 final_response = _stream_delta_text(getattr(_summary_result, "content", None)).strip()
             else:
+                # DEC24: per-call timeout on the iteration-limit summary.
+                # The shared OpenAI client uses read=None (SSE), so without
+                # this the non-streaming summary call can hang forever while
+                # the durable-turn lease refresher keeps the turn lease alive.
+                # See the anthropic_messages branch above for the full RCA.
+                _summary_timeout = (
+                    get_provider_request_timeout(agent.provider, agent.model)
+                    or 300.0
+                )
                 summary_client = agent._ensure_primary_openai_client(
                     reason="iteration_limit_summary"
                 )
                 summary_response = _managed_summary_call(
                     summary_kwargs,
-                    lambda request: summary_client.chat.completions.create(**request),
+                    lambda request: summary_client.chat.completions.create(
+                        **{**request, "timeout": _summary_timeout}
+                    ),
                     retry_count=0,
                 )
                 _summary_result = agent._get_transport().normalize_response(summary_response)
@@ -3243,6 +3272,10 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                 final_response = "I reached the iteration limit and couldn't generate a summary."
         else:
             # Retry summary generation
+            _retry_summary_timeout = (
+                get_provider_request_timeout(agent.provider, agent.model)
+                or 300.0
+            )
             if agent.api_mode == "codex_responses":
                 codex_kwargs = agent._build_api_kwargs(api_messages)
                 codex_kwargs.pop("tools", None)
@@ -3265,7 +3298,9 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                 _ant_kw2 = _merge_nous_portal_messages_extra_body(agent, _ant_kw2)
                 retry_response = _managed_summary_call(
                     _ant_kw2,
-                    agent._anthropic_messages_create,
+                    lambda request: agent._anthropic_messages_create(
+                        {**request, "timeout": _retry_summary_timeout}
+                    ),
                     retry_count=1,
                 )
                 _retry_result = _tretry.normalize_response(retry_response, strip_tool_prefix=agent._is_anthropic_oauth)
@@ -3289,7 +3324,9 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                 )
                 summary_response = _managed_summary_call(
                     summary_kwargs,
-                    lambda request: summary_client.chat.completions.create(**request),
+                    lambda request: summary_client.chat.completions.create(
+                        **{**request, "timeout": _retry_summary_timeout}
+                    ),
                     retry_count=1,
                 )
                 _retry_result = agent._get_transport().normalize_response(summary_response)

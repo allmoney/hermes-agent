@@ -1320,6 +1320,11 @@ class SessionSearchMixin:
     def _trigram_eligible_tokens(query: str) -> bool:
         """True when at least one token is long enough for the trigram tokenizer.
 
+        NOV23_TRIGRAM_GATE_ANY — маркер реестра check-bundled-patches: гейт
+        обязан оставаться `any(...)`. Возврат к `all(...)` отменяет fallback
+        на любом запросе с коротким токеном (M6 / 12 / не) и стоил ~9%
+        recall на измеренной выборке.
+
         The trigram index stores overlapping 3-character sequences, so a token
         shorter than 3 chars produces no trigrams at all. Such tokens are
         DROPPED before the MATCH (see ``_drop_short_trigram_tokens``) instead of

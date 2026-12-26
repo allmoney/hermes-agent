@@ -1050,6 +1050,11 @@ def _serve_plugin_skill(
     )
 
 
+# nov06: a linked_files category above this many names is a bulk asset library,
+# not a list a reader can choose from; it is summarised per directory instead.
+LINKED_FILES_BULK_THRESHOLD = 50
+
+
 def _plugin_skill_linked_files(skill_root: Path) -> Dict[str, List[str]] | None:
     from tools.path_security import validate_within_dir
 
@@ -1650,11 +1655,27 @@ def skill_view(
                     )
 
             # assets/ — agentskills.io standard directory for supplementary files
+            # HANDOFF_PATCH_NOV06_LINKED_FILES_CAP: a bulk asset library (e.g.
+            # logo-design holds 1436 SVGs under assets/library/) used to be
+            # enumerated name-by-name into linked_files, burying the 14 real
+            # references in a 1461-entry list. Nothing is dropped from disk: a
+            # directory that would contribute more than
+            # LINKED_FILES_BULK_THRESHOLD names is collapsed to ONE summary line
+            # (`assets/library/ (1436 files)`) and the concrete names stay
+            # reachable through file_path. A referenced file is unaffected.
             assets_dir = skill_dir / "assets"
             if assets_dir.exists():
-                for f in assets_dir.rglob("*"):
-                    if f.is_file():
+                _assets_all = [f for f in assets_dir.rglob("*") if f.is_file()]
+                if len(_assets_all) <= LINKED_FILES_BULK_THRESHOLD:
+                    for f in _assets_all:
                         asset_files.append(str(f.relative_to(skill_dir)))
+                else:
+                    _by_dir: Dict[str, int] = {}
+                    for f in _assets_all:
+                        _rel = f.relative_to(skill_dir)
+                        _by_dir[str(_rel.parent)] = _by_dir.get(str(_rel.parent), 0) + 1
+                    for _d in sorted(_by_dir):
+                        asset_files.append(f"{_d}/ ({_by_dir[_d]} files)")
 
             scripts_dir = skill_dir / "scripts"
             if scripts_dir.exists():

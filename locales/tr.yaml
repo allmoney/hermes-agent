@@ -238,6 +238,7 @@ gateway:
     title_rejected:        "\n⚠️ Başlık reddedildi: {error}"
     title_error_untitled:  "\n⚠️ {error} — oturum başlıksız başlatıldı."
     title_empty_untitled:  "\n⚠️ Temizlik sonrası başlık boş — oturum başlıksız başlatıldı."
+    queue_carried:         "\n\n📦 Önceki oturumdan devralındı: sırada {count} görev — /queue'da kalırlar ve yine çalıştırılırlar."
     tip:                   "\n✦ İpucu: {tip}"
 
   restart:

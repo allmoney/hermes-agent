@@ -261,6 +261,7 @@ gateway:
     title_rejected:        "\n⚠️ رُفض العنوان: {error}"
     title_error_untitled:  "\n⚠️ {error} — بدأت الجلسة دون عنوان."
     title_empty_untitled:  "\n⚠️ العنوان فارغ بعد التنظيف — بدأت الجلسة دون عنوان."
+    queue_carried:         "\n\n📦 تم ترحيلها من الجلسة السابقة: {count} مهمة في الانتظار — ستبقى في /queue وسيتم تنفيذها."
     tip:                   "\n✦ نصيحة: {tip}"
 
   restart:

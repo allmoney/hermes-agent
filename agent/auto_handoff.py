@@ -121,15 +121,16 @@ def resolve_threshold_pct() -> int:
             pct = int(env_val)
         except ValueError:
             logger.debug("auto_handoff: invalid HERMES_HANDOFF_THRESHOLD_PCT=%r, ignoring", env_val)
-    # 2. config.yaml
+    # 2. config.yaml — canonical loader (test_config_read_guard forbids raw
+    # yaml.safe_load of config.yaml outside owner modules; load_config_readonly
+    # brings the managed-scope overlay + ${ENV} expansion for free).
     try:
-        cfg_path = _hermes_home() / "config.yaml"
-        if cfg_path.exists():
-            import yaml  # type: ignore
-            cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-            cfg_val = (cfg.get("agent") or {}).get("handoff_threshold_pct")
-            if cfg_val is not None:
-                pct = int(cfg_val)
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly() or {}
+        cfg_val = (cfg.get("agent") or {}).get("handoff_threshold_pct")
+        if cfg_val is not None:
+            pct = int(cfg_val)
     except Exception as e:
         logger.debug("auto_handoff: config.yaml read failed: %s", e)
     # clamp

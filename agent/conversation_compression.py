@@ -3143,7 +3143,13 @@ def compress_context(
                     _prov = getattr(_comp, "provider", None) or "auto"
                     _mdl = getattr(_comp, "summary_model", None) or getattr(_comp, "model", None) or "(unknown)"
                     _base = getattr(_comp, "base_url", None) or ""
-                    if _base and _base not in str(_prov):
+                    # Coerce to str: test doubles (MagicMock compressors) can
+                    # return non-string attribute values here; ``in`` against a
+                    # str raises TypeError for a non-str left operand.
+                    _prov = str(_prov)
+                    _mdl = str(_mdl)
+                    _base = str(_base)
+                    if _base and _base not in _prov:
                         _prov_info = f" [provider={_prov} model={_mdl} base_url={_base}]"
                     else:
                         _prov_info = f" [provider={_prov} model={_mdl}]"
@@ -3436,6 +3442,26 @@ def compress_context(
                     # renumber, no contextvar/env/logging re-sync. The session's
                     # id, title, cwd, /goal, and gateway routing all stay put.
                     #
+                    # ★ #21301 EARLY-RETURN: the in-place DB write is the WHOLE
+                    # point of in-place compaction. If the session_db that the
+                    # compressor was bound to at the start of this call is now
+                    # None (the gateway's runner._session_db resolved to a
+                    # different scope mid-compression, or the row was unbound),
+                    # archive_and_compact() has no target and the call below
+                    # raises — which the except handler treats as a rotation
+                    # failure, rolls back, and the gateway logs
+                    # "did not rotate or compact in place" while preserving
+                    # the ORIGINAL transcript unchanged. Every subsequent
+                    # hygiene attempt repeats this, and each attempt ROTATES
+                    # THE SESSION ID (a split), which is what loses turn tails
+                    # mid-flight (the 15.09 21:05 incident).
+                    #
+                    # Fail CLOSED on the in-place path: a session_db that
+                    # vanished mid-compression is a structural failure, not a
+                    # transient one — rolling back and retrying is what produced
+                    # the 22 no-ops across 3 sessions in 24h. Return the input
+                    # unchanged (standard no-op contract) and let the caller's
+                    # auto-compress loop stop retrying for this cycle.
                     # Durable, NON-DESTRUCTIVE replace: soft-archive the
                     # pre-compaction turns (active=0, kept on disk + FTS-searchable +
                     # recoverable) and insert `compressed` as the new live (active=1)
@@ -3449,6 +3475,27 @@ def compress_context(
                     # for search/recovery (Teknium review — keep one durable id
                     # WITHOUT destroying history, unlike a hard replace_messages).
                     # See #38763.
+                    if agent._session_db is None:
+                        logger.warning(
+                            "In-place compression aborted for session %s: "
+                            "session_db is None (was bound at call start) — "
+                            "cannot archive_and_compact. Transcript preserved "
+                            "unchanged; not retrying this cycle (#21301).",
+                            agent.session_id or "?",
+                        )
+                        agent._last_compaction_in_place = False
+                        _existing_sp = getattr(agent, "_cached_system_prompt", None)
+                        if not _existing_sp:
+                            _existing_sp = agent._build_system_prompt(system_message)
+                        _emit_compression_attempt_telemetry(
+                            agent,
+                            started_at=_attempt_started_at,
+                            commit_status="aborted",
+                            split_status="aborted",
+                            failure_class="session_db_unbound",
+                        )
+                        _release_lock()
+                        return messages, _existing_sp
                     from agent.context_compressor import (
                         PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY,
                     )
@@ -3495,6 +3542,45 @@ def compress_context(
                     # this name, so anything that fails from here on rolls the
                     # transcript back instead of leaving the failed attempt's
                     # compacted snapshot in place.
+                    #
+                    # ★ #21301 EARLY-RETURN (rotation path, mirrors the in_place
+                    # guard above): if the session_db the compressor was bound to
+                    # at the start of this call is now None, publish_compression_child
+                    # below has no durable parent to publish against. The except
+                    # handler rolls back and the gateway logs
+                    # "did not rotate or compact in place" while preserving the
+                    # ORIGINAL transcript unchanged — and every subsequent hygiene
+                    # attempt ROTATES THE SESSION ID AGAIN (a split), which is what
+                    # loses turn tails mid-flight (the 15.09 21:05 incident).
+                    #
+                    # Fail CLOSED: a session_db that vanished mid-compression is a
+                    # structural failure, not a transient one. Rolling back and
+                    # retrying is what produced the 22 no-ops across 3 sessions in
+                    # 24h. Return the input unchanged (standard no-op contract)
+                    # and let the caller's auto-compress loop stop retrying this
+                    # cycle.
+                    if agent._session_db is None:
+                        logger.warning(
+                            "Compression rotation aborted for session %s: "
+                            "session_db is None (was bound at call start) — "
+                            "cannot publish compression child. Transcript "
+                            "preserved unchanged; not retrying this cycle "
+                            "(#21301).",
+                            agent.session_id or "?",
+                        )
+                        agent._last_compaction_in_place = False
+                        _existing_sp = getattr(agent, "_cached_system_prompt", None)
+                        if not _existing_sp:
+                            _existing_sp = agent._build_system_prompt(system_message)
+                        _emit_compression_attempt_telemetry(
+                            agent,
+                            started_at=_attempt_started_at,
+                            commit_status="aborted",
+                            split_status="aborted",
+                            failure_class="session_db_unbound",
+                        )
+                        _release_lock()
+                        return messages, _existing_sp
                     old_session_id = agent.session_id
                     current_idx = getattr(agent, "_persist_user_message_idx", None)
                     persisted_history = (

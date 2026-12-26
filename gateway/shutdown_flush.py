@@ -283,6 +283,92 @@ def _serialise_value(value: Any) -> Optional[dict]:
     return {"text": str(value)}
 
 
+def _resolve_session_id_from_key(
+    session_db, session_key: str, ts: Any, path: Path,
+) -> str:
+    """Map a gateway session_key to the concrete sessions.id.
+
+    NOV06_PATCH:pending-session-resolve:v1
+
+    ``_serialise_value`` stores a plain string as ``{"text": ...}`` with no
+    session_id, and ``session_key`` is a routing key
+    ("agent:main:telegram:dm:<chat_id>") -- NOT a sessions.id. The sessions
+    table already carries a ``session_key`` column, so resolve through it
+    instead of dropping the message.
+
+    A routing key spans many sessions (one per conversation window), so
+    pick the session that was alive when the message was flushed: the
+    latest one started at or before *ts*. A 24h slack window keeps a
+    message recoverable when the session row was written slightly after
+    the flush timestamp. Newest-first is the right tie-break: if the
+    resolve is ambiguous the message lands in the most recent window
+    rather than resurrecting a stale one.
+    """
+    try:
+        ts_int = int(float(ts or 0))
+    except (TypeError, ValueError):
+        ts_int = int(time.time())
+    if ts_int <= 0:
+        ts_int = int(time.time())
+
+    sql = (
+        "SELECT id FROM sessions WHERE session_key = ? "
+        "AND started_at <= ? "
+        "AND COALESCE(last_activity_at, started_at) >= ? "
+        "ORDER BY started_at DESC LIMIT 1"
+    )
+    params = (session_key, ts_int, ts_int - 86400)
+    try:
+        # _read_ctx is the documented read path (WAL pool, no writer lock);
+        # reading through it keeps recovery off the writer's choke point.
+        with session_db._read_ctx() as conn:
+            cur = conn.execute(sql, params)
+            row = cur.fetchone()
+    except Exception as exc:
+        logger.warning(
+            "session_key resolution failed for %s (%s): %s",
+            session_key, path, exc,
+        )
+        return ""
+
+    if not row:
+        return ""
+    try:
+        return str(row["id"])
+    except (TypeError, IndexError, KeyError):
+        return str(row[0])
+
+
+def _append_pending_message_verified(
+    session_db, session_id: str, text: str, ts: Any, path: Path,
+) -> bool:
+    """Append a recovered message and PROVE it landed before the file goes.
+
+    NOV06_PATCH:pending-session-resolve:v1
+
+    The pre-nov06 code counted a recovery and unlinked the flush file even
+    when ``append_message`` returned ``None`` (a swallowed write failure,
+    e.g. the ``_conn`` was already torn down by a concurrent close), so a
+    message could be destroyed twice over: not in the DB, and no longer on
+    disk. Here the return value is treated as the contract: no msg_id, no
+    delete. The caller keeps the file for the next startup.
+    """
+    msg_id = session_db.append_message(
+        session_id=session_id,
+        role="user",
+        content=text,
+        timestamp=ts,
+    )
+    if not msg_id:
+        logger.warning(
+            "append_message returned no row id for session %s; keeping %s "
+            "on disk for the next recovery attempt",
+            session_id, path,
+        )
+        return False
+    return True
+
+
 def recover_pending_to_db(
     session_db=None,
 ) -> int:
@@ -371,30 +457,29 @@ def recover_pending_to_db(
             # "agent:main:telegram:supergroup:...").  We need the actual
             # session_id (e.g. "20260728_120000_abc123") to append a
             # message row.  Try the session_id field from the serialised
-            # data first; fall back to scanning sessions for a matching
-            # session_key in the source column.
+            # data first; fall back to resolving session_key against the
+            # sessions table (NOV06_PATCH:pending-session-resolve:v1).
             session_id = data.get("session_id", "")
 
             if not session_id:
-                # Try to extract from the session_key itself — gateway
-                # session keys contain the session_id as the last segment
-                # in some formats, but that's not guaranteed.  Log and
-                # skip if we can't resolve it.
+                session_id = _resolve_session_id_from_key(
+                    session_db, session_key, payload.get("ts"), path,
+                )
+
+            if not session_id:
                 logger.warning(
-                    "Cannot recover pending message for %s: no session_id "
-                    "in flush file and session_key-to-id resolution is not "
-                    "available at this recovery stage. The message text is "
+                    "Cannot recover pending message for %s: session_key did "
+                    "not resolve to any session. The message text is "
                     "preserved in %s",
                     session_key, path,
                 )
                 continue
 
-            session_db.append_message(
-                session_id=session_id,
-                role="user",
-                content=text,
-                timestamp=payload.get("ts", int(time.time())),
-            )
+            if not _append_pending_message_verified(
+                session_db, session_id, text,
+                payload.get("ts", int(time.time())), path,
+            ):
+                continue
             recovered += 1
             path.unlink(missing_ok=True)
         except BaseException:

@@ -238,6 +238,7 @@ gateway:
     title_rejected:        "\n⚠️ 제목이 거부되었습니다: {error}"
     title_error_untitled:  "\n⚠️ {error} — 제목 없이 세션을 시작했습니다."
     title_empty_untitled:  "\n⚠️ 정리 후 제목이 비어 있습니다 — 제목 없이 세션을 시작했습니다."
+    queue_carried:         "\n\n📦 이전 세션에서 이월됨: 대기열 작업 {count}개 — /queue에 유지되며 계속 실행됩니다."
     tip:                   "\n✦ 팁: {tip}"
 
   restart:

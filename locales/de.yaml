@@ -238,6 +238,7 @@ gateway:
     title_rejected:        "\n⚠️ Titel abgelehnt: {error}"
     title_error_untitled:  "\n⚠️ {error} — Sitzung ohne Titel gestartet."
     title_empty_untitled:  "\n⚠️ Titel ist nach Bereinigung leer — Sitzung ohne Titel gestartet."
+    queue_carried:         "\n\n📦 Aus der vorherigen Sitzung übernommen: {count} Aufgabe(n) in der Warteschlange — sie bleiben in /queue und werden weiterhin ausgeführt."
     tip:                   "\n✦ Tipp: {tip}"
 
   restart:

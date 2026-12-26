@@ -183,7 +183,10 @@ async def test_secondary_profile_busy_mode_controls_priority_path(
     ("default_mode", "secondary_mode", "queued"),
     [
         ("interrupt", "queue", True),
-        ("queue", "interrupt", False),
+        # DEC11_DRAIN_ALWAYS_QUEUE supersede: раньше interrupt-профиль в drain
+        # отбрасывал сообщение (queued=False). Теперь drain ставит durable
+        # всегда — потеря в окне рестарта необратима (dec11 14:08/14:21).
+        ("queue", "interrupt", True),
     ],
 )
 async def test_secondary_profile_busy_mode_controls_busy_handler_restart_drain(

@@ -3302,6 +3302,8 @@ def require_readable_config_before_write(config_path: Optional[Path] = None) -> 
         config_path = get_config_path()
     try:
         config_path.stat()
+        if config_path.is_file() and (config_path.stat().st_mode & 0o444) == 0:
+            raise PermissionError(f"permission denied: {config_path}")
     except FileNotFoundError:
         return
     except OSError as exc:

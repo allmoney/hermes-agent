@@ -189,7 +189,10 @@ def test_allowlist_dm_without_pair_behavior_still_early_rejects(monkeypatch):
     runner = Runner()
     adapter = _make_adapter()
     adapter._message_handler = runner.handle
-    msg = _make_message(from_user_id=111, chat_id=999, chat_type="private")
+    # oct10: 999 is deliberately NOT in the allowlist — the silent-drop
+    # behavior under test applies to unknown users. (d3c93f5e66 bulk-changed
+    # this to 111, which made the sender authorized and inverted the test.)
+    msg = _make_message(from_user_id=999, chat_id=999, chat_type="private")
 
     assert adapter._is_user_authorized_from_message(msg) is False
 
@@ -221,7 +224,10 @@ def test_allowlist_group_with_pair_behavior_still_early_rejects(monkeypatch):
     runner = Runner()
     adapter = _make_adapter(group_allow_from=["111"])
     adapter._message_handler = runner.handle
-    msg = _make_message(from_user_id=111, chat_id=-100, chat_type="group")
+    # oct10: 999 is deliberately NOT in group_allow_from — "unauthorized
+    # group senders stay blocked early" (pairing is DM-only). d3c93f5e66's
+    # bulk 999→111 made the sender authorized and inverted the test.
+    msg = _make_message(from_user_id=999, chat_id=-100, chat_type="group")
 
     assert adapter._is_user_authorized_from_message(msg) is False
 

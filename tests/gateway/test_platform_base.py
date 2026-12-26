@@ -911,6 +911,19 @@ class TestDockerContainerMediaPathTranslation:
         monkeypatch.setenv("TERMINAL_SANDBOX_DIR", str(sandbox))
         monkeypatch.delenv("TERMINAL_DOCKER_VOLUMES", raising=False)
 
+        import gateway.platforms.base as base
+
+        # Hermeticity: the module-level Hermes roots are captured at import
+        # (session conftest already sandboxes them away from /root/.hermes),
+        # and the "/root denied-prefix" entry carries a running-user-home
+        # exception. On a root-run machine a REAL /root/.hermes/auth.json
+        # exists, so without pinning HOME away from /root the literal path
+        # would fall through the home exception and deliver — which is a
+        # property of the host, not of the translation logic under test.
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setattr(base, "_HERMES_HOME", hermes_home)
+        monkeypatch.setattr(base, "_HERMES_ROOT", hermes_home)
+
         assert BasePlatformAdapter.validate_media_delivery_path(
             "/root/.hermes/auth.json"
         ) is None

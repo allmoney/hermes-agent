@@ -363,6 +363,42 @@ def format_uptime_short(seconds: int) -> str:
     return f"{hours}h {mins}m"
 
 
+def _is_pure_verification(command: str) -> bool:
+    """NOV15_PURE_VERIFICATION: measures the tree without editing it.
+
+    Whether a background command measures the tree without also editing it.
+
+    A run like ``cp patch.py mod.py && pytest`` proves the state *after* its
+    own mutation — filing it as evidence lets a suite pass because the command
+    that created the failure also ran. Mutating verbs anywhere in the chain, or
+    a pipe (whose status belongs to the last command), disqualify the run.
+    """
+    if not command or "|" in command:
+        return False
+    # A heredoc feeds arbitrary code to the shell: `python3 - <<'EOF' … EOF`
+    # rewrote a module above its own pytest run (evidence rows 5011/5012).
+    if "<<" in command:
+        return False
+    tokens = command.replace("&&", " ; ").replace(";", " ; ").split()
+    if any(Path(tok).name == "git" for tok in tokens):
+        return False
+    return not any(Path(tok).name in _MUTATING_VERBS for tok in tokens)
+
+
+# Verbs that edit the tree as a direct effect of the invocation. Package
+# runners and `hermes` are NOT here: `npm run check` / `hermes verify` measure,
+# and only their inner script could mutate — which the caller cannot see from
+# the command line anyway. `git` is handled separately: every subcommand is
+# treated as mutating, since `git status` costing a missed measurement is far
+# cheaper than `git checkout -- .` filed as proof.
+_MUTATING_VERBS = frozenset(
+    {
+        "cp", "mv", "rm", "sed", "tee", "truncate", "dd", "chmod", "chown",
+        "patch", "install", "ln", "touch", "mkdir", "rmdir", "rmtree",
+    }
+)
+
+
 @dataclass
 class ProcessSession:
     """A tracked background process with output buffering."""
@@ -1588,6 +1624,61 @@ class ProcessRegistry:
             }
             _redact_process_result(notification)
             self.completion_queue.put(notification)
+
+        # nov15: a background run is verification evidence too.
+        #
+        # record_terminal_result was only called from the foreground branch of
+        # terminal_tool, and foreground is capped at FOREGROUND_MAX_TIMEOUT
+        # (420s). Any suite longer than that — scripts/ at ~5min, polymarket-arb
+        # at ~5min — could NEVER become evidence: the run was killed by the
+        # timeout before the result dict existed, so the verify-on-stop marker
+        # stayed "stale" while the tree was demonstrably green, and the honest
+        # way to clear it was to re-run a narrow subset. A green gauge that
+        # cannot be earned is one people learn to ignore — the same failure mode
+        # as drift rc=2 with its 8-false-alarms record.
+        #
+        # Guarded exactly like the foreground path (classify_verification_command
+        # decides whether the command even counts as verification, and a failing
+        # run records a *failing* evidence row, not a pass). Excluded:
+        #   - killed/lost sessions: the exit code describes the kill, not the run;
+        #   - negative/completion_reason != "exited": same reason;
+        #   - exit codes outside 0..125: shells use >128 for signals.
+        # Fail-closed: never let an evidence write break process bookkeeping.
+        # `was_running` is the same idempotency guard the notification uses:
+        # kill_process() and the reader thread both call _move_to_finished(),
+        # so without it one run could file two evidence rows.
+        #
+        # A command that also MUTATES (the heredoc that rewrote a module above
+        # `pytest` in the same `&&` chain) is not a clean measurement: the run
+        # proves the tree it just edited, and the row would claim a pass for a
+        # suite that only ran because the mutation before it succeeded. Only an
+        # unpiped, pure invocation counts.
+        # NOV15_BG_EVIDENCE: completion is the only writer a long run can reach.
+        if was_running and session.completion_reason == "exited" and _is_pure_verification(
+            session.command
+        ):
+            exit_code = session.exit_code
+            if isinstance(exit_code, int) and 0 <= exit_code <= 125:
+                try:
+                    from agent.verification_evidence import record_terminal_result
+                    from tools.ansi_strip import strip_ansi as _strip
+
+                    output = (
+                        _strip(session.output_buffer[-2000:])
+                        if session.output_buffer
+                        else ""
+                    )
+                    record_terminal_result(
+                        command=session.command,
+                        cwd=getattr(session, "cwd", None),
+                        session_id=session.task_id or session.session_key,
+                        exit_code=exit_code,
+                        output=output,
+                    )
+                except Exception:
+                    logger.debug(
+                        "background verification evidence failed", exc_info=True
+                    )
 
     # ----- Query Methods -----
 

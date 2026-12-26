@@ -683,7 +683,14 @@ _STRIP_TOOL_CALL_LEAKS_RE = re.compile(
     #    eating the leading ``<`` (only ``m:think`` survives).  Eat the
     #    prefix plus the rest of the line — we can't find the matching
     #    close tag in the same shape, so we strip to EOL.
-    r"|\bmm:think(?:ing)?>[^\n]*",
+    r"|\bmm:think(?:ing)?>[^\n]*"
+    # 6. BUNDLED_PATCH_OCT02_BARE_JSON_LEAK (oct02 [117056]):
+    #    bare JSON tool-call emitted as assistant CONTENT
+    #    (no XML wrapper) by pool models: {"name":..,"arguments":{..}},
+    #    the TOOL_CALL/END_TOOL_CALL pseudo-XML block, orphan markers.
+    r'|\{\s*"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*\{.*?\}\s*\}'
+    r'|\bTOOL_CALL\b.*?\bEND_TOOL_CALL\b'
+    r'|\b(?:TOOL_CALL|END_TOOL_CALL)\b[^\n]*',
     re.DOTALL,
 )
 
@@ -1615,11 +1622,40 @@ class TelegramAdapter(BasePlatformAdapter):
         topic_id = metadata.get("direct_messages_topic_id") or metadata.get("telegram_direct_messages_topic_id")
         return str(topic_id) if topic_id is not None else None
 
+    def _remember_own_message(self, message_id) -> None:
+        """DEC10_NO_SELF_QUOTE: запомнить id своего исходящего сообщения."""
+        try:
+            mid = int(message_id)
+        except (TypeError, ValueError):
+            return
+        ids = getattr(self, "_own_sent_ids", None)
+        if ids is None:
+            from collections import deque
+            ids = self._own_sent_ids = deque(maxlen=500)
+        if mid not in ids:
+            ids.append(mid)
+
+    def _is_own_sent_id(self, message_id) -> bool:
+        """DEC10_NO_SELF_QUOTE: True, если id принадлежит нашему сообщению."""
+        ids = getattr(self, "_own_sent_ids", None)
+        if not ids:
+            return False
+        try:
+            return int(message_id) in ids
+        except (TypeError, ValueError):
+            return False
+
     @classmethod
     def _metadata_reply_to_message_id(cls, metadata: Optional[Dict[str, Any]]) -> Optional[int]:
         if not metadata:
             return None
+        # DEC10_ANCHOR_KEY: stream_consumer._metadata_for_send writes the inbound
+        # anchor as plain "reply_to_message_id"; the DM-topic path uses the
+        # namespaced "telegram_reply_to_message_id". Reading only the namespaced
+        # key meant every fallback/final send silently lost the quote.
         reply_to = metadata.get("telegram_reply_to_message_id")
+        if reply_to is None:
+            reply_to = metadata.get("reply_to_message_id")
         return int(reply_to) if reply_to is not None else None
 
     @classmethod
@@ -2286,16 +2322,18 @@ class TelegramAdapter(BasePlatformAdapter):
         case so the legacy path stays the single source of the refuse result.
         """
         metadata_reply_to = self._metadata_reply_to_message_id(metadata)
+        if metadata_reply_to is not None and self._is_own_sent_id(metadata_reply_to):
+            metadata_reply_to = None  # DEC10_NO_SELF_QUOTE
         private_dm_topic_send = self._is_private_dm_topic_send(chat_id, thread_id, metadata)
         dm_topic_reply_to_off = (
             private_dm_topic_send
             and self._reply_to_mode == "off"
             and bool(metadata and metadata.get("telegram_dm_topic_reply_fallback"))
         )
+        # META_ANCHOR_DEC10: same fallback as send() — metadata may be the only
+        # carrier of the inbound anchor on fallback/final rich sends.
         reply_to_source = reply_to or (
-            str(metadata_reply_to)
-            if private_dm_topic_send and metadata_reply_to is not None
-            else None
+            str(metadata_reply_to) if metadata_reply_to is not None else None
         )
         if private_dm_topic_send:
             should_thread = reply_to_source is not None and self._reply_to_mode != "off"
@@ -2368,6 +2406,15 @@ class TelegramAdapter(BasePlatformAdapter):
             msg = await self._bot.do_api_request(
                 "sendRichMessage", api_kwargs=payload
             )
+            try:  # TG_ANCHOR_AUDIT_DEC10
+                # Rich path returns a raw dict, not a Message — record the
+                # applied/rejected verdict here too, otherwise the audit log
+                # shows a "request" with no outcome for every long final reply.
+                from gateway.tg_anchor_audit import audit_applied, register_outgoing
+                audit_applied(chat_id, reply_to_id, msg)
+                register_outgoing(chat_id, msg)
+            except Exception:
+                pass
         except Exception as exc:
             if self._is_rich_fallback_error(exc):
                 if self._is_rich_capability_error(exc):
@@ -5282,6 +5329,16 @@ class TelegramAdapter(BasePlatformAdapter):
         if not content or not content.strip():
             return SendResult(success=True, message_id=None)
 
+        try:  # TG_ANCHOR_AUDIT_DEC10
+            from gateway.tg_anchor_audit import audit_request
+            audit_request(
+                chat_id, reply_to,
+                f"send_enter(meta_reply={self._metadata_reply_to_message_id(metadata)!r},"
+                f"len={len(content)},notify={bool((metadata or {}).get('notify'))})",
+            )
+        except Exception:
+            pass
+
         # Defense-in-depth: strip leaked tool-call JSON/XML fragments
         # before any formatting/send path. See `_sanitize_tool_call_leaks`
         # and skill `devops/telegram-output-discipline`.
@@ -5299,6 +5356,9 @@ class TelegramAdapter(BasePlatformAdapter):
                 rich_result = await self._try_send_rich(chat_id, content, reply_to, metadata)
                 if rich_result is not None:
                     if rich_result.success:
+                        self._remember_own_message(  # DEC10_NO_SELF_QUOTE
+                            getattr(rich_result, "message_id", None)
+                        )
                         # Re-trigger typing like the legacy success path does,
                         # but ONLY for intermediate sends. On the final reply
                         # (metadata["notify"]) the gateway has already torn down
@@ -5351,6 +5411,11 @@ class TelegramAdapter(BasePlatformAdapter):
             for i, chunk in enumerate(chunks):
                 retried_thread_not_found = False
                 metadata_reply_to = self._metadata_reply_to_message_id(metadata)
+                if metadata_reply_to is not None and self._is_own_sent_id(metadata_reply_to):
+                    # DEC10_NO_SELF_QUOTE: metadata-якорь в DM — это id сообщения,
+                    # на которое ответил пользователь, то есть НАШЕ сообщение.
+                    # Цитировать себя бессмысленно и выглядит как «чужая задача».
+                    metadata_reply_to = None
                 private_dm_topic_send = self._is_private_dm_topic_send(chat_id, thread_id, metadata)
                 # reply_to_mode="off" on the existing telegram_dm_topic_reply_fallback path
                 # is an explicit user opt-in to "message_thread_id alone is enough" (PR #23994
@@ -5362,8 +5427,13 @@ class TelegramAdapter(BasePlatformAdapter):
                     and self._reply_to_mode == "off"
                     and bool(metadata and metadata.get("telegram_dm_topic_reply_fallback"))
                 )
+                # META_ANCHOR_DEC10: metadata carries the inbound anchor
+                # (stream_consumer._metadata_for_send). Fallback send paths pass
+                # metadata WITHOUT reply_to, so restricting this fallback to
+                # DM topics silently dropped the quote on every fallback final —
+                # first message of a task arrived unquoted.
                 reply_to_source = reply_to or (
-                    str(metadata_reply_to) if private_dm_topic_send and metadata_reply_to is not None else None
+                    str(metadata_reply_to) if metadata_reply_to is not None else None
                 )
                 if private_dm_topic_send:
                     should_thread = (
@@ -5421,6 +5491,12 @@ class TelegramAdapter(BasePlatformAdapter):
                                 )
                             else:
                                 raise
+                        try:  # TG_ANCHOR_AUDIT_DEC10
+                            from gateway.tg_anchor_audit import audit_applied, register_outgoing
+                            audit_applied(chat_id, reply_to_id, msg)
+                            register_outgoing(chat_id, msg)
+                        except Exception:
+                            pass
                         break  # success
                     except _NetErr as send_err:
                         # BadRequest is a subclass of NetworkError in
@@ -5483,6 +5559,11 @@ class TelegramAdapter(BasePlatformAdapter):
                                     "[%s] Reply target deleted, retrying without reply_to: %s",
                                     self.name, safe_send_error,
                                 )
+                                try:  # TG_ANCHOR_AUDIT_DEC10
+                                    from gateway.tg_anchor_audit import audit_rejected
+                                    audit_rejected(chat_id, reply_to_id, safe_send_error)
+                                except Exception:
+                                    pass
                                 reply_to_id = None
                                 if metadata and metadata.get("telegram_dm_topic_reply_fallback"):
                                     thread_kwargs = {}
@@ -5541,6 +5622,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                 continue
                         raise
                 message_ids.append(str(msg.message_id))
+                self._remember_own_message(msg.message_id)  # DEC10_NO_SELF_QUOTE
 
             # Re-trigger typing indicator after sending a message.
             # Telegram clears the typing state when a new message is delivered,
@@ -10917,7 +10999,7 @@ class TelegramAdapter(BasePlatformAdapter):
             _chat_id_str if thread_id_str else None,
         )
 
-        return MessageEvent(
+        event = MessageEvent(
             text=message.text or "",
             message_type=msg_type,
             source=source,
@@ -10930,6 +11012,18 @@ class TelegramAdapter(BasePlatformAdapter):
             channel_prompt=_channel_prompt,
             timestamp=message.date,
         )
+        # HANDOFF_PATCH_DEC14_WAL_EARLIEST: пишем полный текст в write-ahead
+        # журнал ЗДЕСЬ, на входе адаптера — до любых развилок run.py. 14.12
+        # живой разрыв: WAL молчал 00:11→10:39 (10.5 ч), и потерянное сообщение
+        # восстановилось превью [:80] из gateway.log. Дубль с записью из run.py
+        # безвреден: id детерминирован (platform|chat|msg|text), сторож
+        # дедуплицирует по id.
+        try:
+            from gateway.inbound_wal import record_ingress
+            record_ingress(event, source)
+        except Exception:
+            pass
+        return event
 
     # ── Message reactions (processing lifecycle) ──────────────────────────
 
@@ -11226,12 +11320,18 @@ def _apply_yaml_config(yaml_cfg: dict, telegram_cfg: dict) -> dict | None:
     if allowed_users is not None:
         if isinstance(allowed_users, list):
             allowed_users = ",".join(str(v) for v in allowed_users)
-        os.environ["TELEGRAM_ALLOWED_USERS"] = str(allowed_users)
+        # Multiplex: never write a scoped profile's DM gate into the
+        # process-global env (first-writer-wins would pin it for every
+        # other profile — issue #72348). The scoped read path
+        # (_scoped_gate_env → secret scope) resolves it per profile.
+        if not _skip_env_bridge:
+            os.environ["TELEGRAM_ALLOWED_USERS"] = str(allowed_users)
     group_allowed_users = telegram_cfg.get("group_allow_from") or _telegram_extra.get("group_allow_from")
     if group_allowed_users is not None and not os.getenv("TELEGRAM_GROUP_ALLOWED_USERS"):
         if isinstance(group_allowed_users, list):
             group_allowed_users = ",".join(str(v) for v in group_allowed_users)
-        os.environ["TELEGRAM_GROUP_ALLOWED_USERS"] = str(group_allowed_users)
+        if not _skip_env_bridge:
+            os.environ["TELEGRAM_GROUP_ALLOWED_USERS"] = str(group_allowed_users)
     group_allowed_chats = telegram_cfg.get("group_allowed_chats") or _telegram_extra.get("group_allowed_chats")
     if group_allowed_chats is not None and not os.getenv("TELEGRAM_GROUP_ALLOWED_CHATS"):
         if isinstance(group_allowed_chats, list):

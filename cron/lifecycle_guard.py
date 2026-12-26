@@ -59,7 +59,15 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
     # `start` is intentionally excluded: starting a gateway from inside a
     # gateway is benign (a no-op or "already running" error), and a
     # legitimate cron job might start a sibling profile's gateway.
-    r"(?:hermes\s+gateway\s+(?:restart|stop))"
+    # HANDOFF_PATCH_SEP21_PY_DATA_BOUNDARY: `[ \t]+`, not `\s+`, so the match
+    # cannot span raw newlines. This branch is the only one that allowed it,
+    # contradicting the "anchored on a concrete command identifier ... not on
+    # prose" contract above: a data file whose text happens to end a line with
+    # `hermes` and start the next with `gateway restart` matched, which is how
+    # a read-only YAML/JSON read was blocked (2026-09-21). Real invocations
+    # split across lines use a backslash continuation, which
+    # `_SHELL_LINE_CONTINUATION` already collapses to a space before matching.
+    r"(?:hermes[ \t]+gateway[ \t]+(?:restart|stop))"
     # Branch B: launchctl ops on a hermes-gateway label. macOS launchd
     # labels look like `ai.hermes.gateway` / `hermes-gateway`. Requiring the
     # gateway identifier prevents blocking unrelated hermes services (e.g.
@@ -440,6 +448,340 @@ def _iter_shell_command_payloads(command: str) -> Iterator[str]:
                 break
 
 
+# ---------------------------------------------------------------------------
+# HANDOFF_PATCH_SEP21_PY_DATA_BOUNDARY (sep21): interpreter-aware boundary.
+#
+# `_iter_referenced_shell_scripts` tokenizes a command with shlex and treats any
+# token landing in "executable position" of a punctuation-split fragment as a
+# referenced shell script. Inside Python source that heuristic misfires: the
+# parentheses of an expression split the segment, so the DATA path in
+# `yaml.safe_load(Path('/root/.hermes/config.yaml').read_text())` becomes a
+# segment executable, the guard reads the YAML file, and any lifecycle-shaped
+# string in that data blocks a read-only command. Observed live 2026-09-21: a
+# config-reading python heredoc was refused with "command or referenced script
+# cannot restart or stop the gateway" although `_direct_lifecycle_scan` of the
+# command text was False — the verdict came solely from reading the data file.
+# The same heuristic incidentally caught `exec(Path(p).read_text())` while
+# MISSING `python3 p` operands entirely, so one heuristic produced both the
+# false positive and two false negatives.
+#
+# The boundary is now semantic: Python source regions (heredoc bodies fed to a
+# Python interpreter, `-c` payloads, script operands) are analysed as Python,
+# not as shell. A path referenced from Python source is read and scanned only
+# when that same source contains an execution-capable construct; a pure data
+# read (yaml/json/toml/csv loaders, plain file reads) is exempt. Shell
+# references keep the original fail-closed walk: `bash p`, `source p`, a bare
+# executable path, and `sh -c` payloads are unchanged. Extension/suffix is
+# never the discriminator — the same file can be read as data now and executed
+# later — so the exemption is driven by the consuming code, not the filename.
+# ---------------------------------------------------------------------------
+
+_PY_INTERPRETER_NAMES = re.compile(r"^(?:python[0-9.]*|py)$", re.IGNORECASE)
+_HEREDOC_REDIRECT = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+
+# Execution-capable constructs in Python source. Deliberately broad (including
+# `getattr`/`globals`/`locals` indirection): when any of these appears, every
+# path the source references is treated as potentially executed and read, i.e.
+# the original fail-closed behaviour. Only a source with none of them — a pure
+# data read — is exempt.
+_PY_EXECUTION_MARKERS = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"(?:exec|eval|compile|__import__|getattr|globals|locals|popen|runpy|"
+    r"SourceFileLoader|load_module|importlib|subprocess|pty)\b"
+    r"|os\.(?:system|popen|exec[lv]?[pe]?|spawn[lv]?[pe]?)\b"
+    r"|shell\s*=\s*True|sys\.executable|shutil\.which"
+)
+_PY_STRING_LITERAL = re.compile(r"""(['"])([^'"\n]*)\1""")
+_PY_COMMAND_CALL = re.compile(
+    r"\b(?:os\.system|os\.popen|subprocess\.[A-Za-z_]+|pty\.spawn)\s*"
+    r"\((?P<args>[^()]*)"
+)
+
+
+def _is_python_interpreter(token: str) -> bool:
+    return bool(_PY_INTERPRETER_NAMES.match(Path(token).name))
+
+
+def _iter_python_heredocs(command: str) -> Iterator[tuple[str, str]]:
+    """Yield ``(header, body)`` for heredocs fed to a Python interpreter.
+
+    Only interpreters are yielded: a heredoc handed to ``sh``/``bash`` is shell
+    source and must keep the original shell walk. The header is the redirect
+    line up to the ``<<`` operator.
+    """
+    lines = command.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        redirect = _HEREDOC_REDIRECT.search(line)
+        header = line[: redirect.start()] if redirect else ""
+        if redirect and any(
+            _is_python_interpreter(token)
+            for token in header.split()
+            if not token.startswith("-")
+        ):
+            delimiter = redirect.group(2)
+            body: list[str] = []
+            index += 1
+            while index < len(lines) and lines[index].strip() != delimiter:
+                body.append(lines[index])
+                index += 1
+            yield header, "\n".join(body)
+        index += 1
+
+
+def _mask_python_heredocs(command: str) -> str:
+    """Drop Python heredoc bodies so the shell walk cannot read their data paths."""
+    lines = command.splitlines()
+    kept: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        redirect = _HEREDOC_REDIRECT.search(line)
+        header = line[: redirect.start()] if redirect else ""
+        if redirect and any(
+            _is_python_interpreter(token)
+            for token in header.split()
+            if not token.startswith("-")
+        ):
+            delimiter = redirect.group(2)
+            kept.append(header)
+            index += 1
+            while index < len(lines) and lines[index].strip() != delimiter:
+                index += 1
+            if index < len(lines):
+                kept.append(lines[index])
+        else:
+            kept.append(line)
+        index += 1
+    return "\n".join(kept)
+
+
+def _python_invocation_arguments(segment: list[str]) -> Optional[list[str]]:
+    """Return a Python interpreter's arguments, unwrapping ``env`` prefixes."""
+    index = _command_token_index(segment)
+    if index is None:
+        return None
+    word = segment[index]
+    rest = segment[index + 1 :]
+    while Path(word).name == "env":
+        while rest and (rest[0].startswith("-") or ("=" in rest[0] and not rest[0].startswith("/"))):
+            rest = rest[1:]
+        if not rest:
+            return None
+        word, rest = rest[0], rest[1:]
+    if not _is_python_interpreter(word):
+        return None
+    return rest
+
+
+def _iter_python_operand_sources(
+    command: str,
+    *,
+    cwd: Optional[str],
+    read_remote_script: Optional[_ReadRemoteScriptFn] = None,
+) -> Iterator[str]:
+    """Yield source text for ``python3 script.py`` operands and ``-c`` payloads."""
+    for segment in _iter_command_segments(command):
+        arguments = _python_invocation_arguments(segment)
+        if arguments is None:
+            continue
+        for position, argument in enumerate(arguments):
+            if argument in {"-c", "--command"} and position + 1 < len(arguments):
+                yield arguments[position + 1]
+                break
+            if argument.startswith("-"):
+                continue
+            resolved = _resolve_terminal_script_path(argument, cwd)
+            if resolved is None:
+                break
+            script_text, unsafe = _read_referenced_script(resolved)
+            if unsafe:
+                yield "hermes gateway restart"
+                break
+            if script_text is None and read_remote_script is not None:
+                script_text, unsafe = _sanitize_remote_script_text(
+                    read_remote_script(str(resolved))
+                )
+                if unsafe:
+                    yield "hermes gateway restart"
+                    break
+            if script_text:
+                yield script_text
+            break
+
+
+def _iter_python_sources(
+    command: str,
+    *,
+    cwd: Optional[str],
+    read_remote_script: Optional[_ReadRemoteScriptFn] = None,
+) -> Iterator[str]:
+    """Yield every Python source region of *command*."""
+    for _header, body in _iter_python_heredocs(command):
+        if body.strip():
+            yield body
+    yield from _iter_python_operand_sources(
+        command, cwd=cwd, read_remote_script=read_remote_script
+    )
+
+
+def _iter_python_referenced_paths(source: str, cwd: Optional[str]) -> Iterator[Path]:
+    """Yield path-like literals of Python source (only consulted on exec markers)."""
+    for match in _PY_STRING_LITERAL.finditer(source):
+        candidate = match.group(2)
+        if not candidate or candidate.startswith(("http://", "https://")):
+            continue
+        if "/" in candidate or candidate.endswith((".py", ".sh", ".bash", ".zsh")):
+            resolved = _resolve_terminal_script_path(candidate, cwd)
+            if resolved is not None:
+                yield resolved
+
+
+def _iter_argv_joined_forms(args: str) -> Iterator[str]:
+    """Yield the argv-list reading of ``args``.
+
+    HANDOFF_PATCH_SEP21_PY_SPAWN_SEQUENCE (sep21): an argv list spreads one
+    command over several literals. ``['hermes','gateway','restart']`` reaches
+    the shell as ``hermes gateway restart`` — a comma between literals is an
+    argv boundary, so it joins with a space — while ``'res' + 'tart'`` inside
+    one entry is source-level concatenation and joins with nothing. The single
+    resulting reading is only a candidate string for the existing lifecycle
+    scan, so this can add blocking but never exempt anything.
+    """
+    matches = list(_PY_STRING_LITERAL.finditer(args))
+    if len(matches) < 2:
+        return
+    parts: list[str] = []
+    previous_end = None
+    for match in matches:
+        if previous_end is None:
+            parts.append(match.group(2))
+        else:
+            gap = args[previous_end:match.start()]
+            glue = "" if re.fullmatch(r"[ \t]*\+[ \t]*", gap) else " "
+            parts.append(glue + match.group(2))
+        previous_end = match.end()
+    # Glue already carries the separator, so concatenate rather than join.
+    candidate = "".join(parts)
+    if candidate.strip():
+        yield candidate
+
+
+def _iter_python_command_payloads(source: str) -> Iterator[str]:
+    """Yield shell command strings passed to Python execution helpers.
+
+    HANDOFF_PATCH_SEP21_PY_SPAWN_SEQUENCE (sep21): the argv-list form
+    (``subprocess.run(['hermes','gateway','restart'])``) splits one command
+    across several literals, so the per-literal walk above never sees it.
+    The same call is therefore also yielded in its joined argv readings,
+    which is how the argv form reaches the shell. This is additive: it can
+    only add blocking, never exempt anything.
+    """
+    for match in _PY_COMMAND_CALL.finditer(source):
+        literals = [
+            literal.group(2)
+            for literal in _PY_STRING_LITERAL.finditer(match.group("args"))
+        ]
+        for payload in literals:
+            if payload.strip():
+                yield payload
+        for joined in _iter_argv_joined_forms(match.group("args")):
+            yield joined
+
+
+def _python_source_is_unsafe(
+    source: str,
+    *,
+    cwd: Optional[str],
+    depth: int,
+    visited: set[Path],
+    read_remote_script: Optional[_ReadRemoteScriptFn] = None,
+) -> bool:
+    """Verdict for a Python source region (never tokenized as shell)."""
+    if _direct_lifecycle_scan(source):
+        return True
+    for payload in _iter_python_command_payloads(source):
+        if _contains_unsafe_gateway_action(
+            payload,
+            cwd=cwd,
+            depth=depth + 1,
+            visited=visited,
+            read_remote_script=read_remote_script,
+        ):
+            return True
+    if not _PY_EXECUTION_MARKERS.search(source):
+        # Pure data read (yaml/json/toml/csv loader, read_text, ...): the paths
+        # it touches are data, not referenced scripts.
+        return False
+    for path in _iter_python_referenced_paths(source, cwd):
+        if _scan_referenced_script_path(
+            path,
+            cwd=cwd,
+            depth=depth,
+            visited=visited,
+            read_remote_script=read_remote_script,
+        ):
+            return True
+    return False
+
+
+def _scan_referenced_script_path(
+    script_path: Path,
+    *,
+    cwd: Optional[str],
+    depth: int,
+    visited: set[Path],
+    read_remote_script: Optional[_ReadRemoteScriptFn] = None,
+) -> bool:
+    """Read one referenced script (bounded) and recurse into its text."""
+    # Do not touch a FileProvider path even to discover whether the file
+    # is hydrated. The lexical check covers direct cloud paths; the
+    # resolved check below covers local launchers that are symlinks into
+    # a cloud subtree. _read_referenced_script repeats both checks as the
+    # shared choke point, so every caller stays covered even if this
+    # walk-level short-circuit is bypassed.
+    if _is_cloud_placeholder_path(script_path):
+        return True
+    try:
+        resolved = script_path.resolve(strict=False)
+    except (OSError, ValueError):
+        # OSError: unreadable/long paths. ValueError: embedded NUL byte
+        # from a binary's decoded contents tokenized as a path — a
+        # guarded path must never crash the guard (#76762).
+        resolved = script_path
+    if _is_cloud_placeholder_path(resolved):
+        return True
+    if resolved in visited:
+        return False
+    visited.add(resolved)
+    script_text, unsafe = _read_referenced_script(script_path)
+    if unsafe:
+        return True
+    if script_text is None and read_remote_script is not None:
+        # Local path missing; try the remote backend if one is available.
+        # The callback's output crosses the same trust boundary as a
+        # local read — sanitize it identically before it enters the
+        # recursion (binary skip + size fail-closed).
+        script_text, unsafe = _sanitize_remote_script_text(
+            read_remote_script(str(script_path))
+        )
+        if unsafe:
+            return True
+    if not script_text:
+        return False
+    # Relative references inside a script resolve against that script's
+    # directory, not the original command's cwd.
+    script_dir = _resolve_script_directory(str(resolved)) or cwd
+    return _contains_unsafe_gateway_action(
+        script_text,
+        cwd=script_dir,
+        depth=depth + 1,
+        visited=visited,
+        read_remote_script=read_remote_script,
+    )
+
+
 def _resolve_script_directory(script_path: str) -> Optional[str]:
     """Return the directory *script_path* resolves to, handling relative names."""
     try:
@@ -584,49 +926,31 @@ def _contains_unsafe_gateway_action(
         ):
             return True
 
-    for script_path in _iter_referenced_shell_scripts(command, cwd=cwd):
-        # Do not touch a FileProvider path even to discover whether the file
-        # is hydrated. The lexical check covers direct cloud paths; the
-        # resolved check below covers local launchers that are symlinks into
-        # a cloud subtree. _read_referenced_script repeats both checks as the
-        # shared choke point, so every caller stays covered even if this
-        # walk-level short-circuit is bypassed.
-        if _is_cloud_placeholder_path(script_path):
+    # HANDOFF_PATCH_SEP21_PY_DATA_BOUNDARY: Python source regions are analysed
+    # as Python. Referenced paths inside them are read only when the same
+    # source contains an execution-capable construct, so a data read
+    # (`yaml.safe_load(Path(cfg).read_text())`) can no longer be mistaken for a
+    # referenced shell script — while `exec(Path(p).read_text())` and
+    # `python3 p` operands stay blocked.
+    for source in _iter_python_sources(
+        command, cwd=cwd, read_remote_script=read_remote_script
+    ):
+        if _python_source_is_unsafe(
+            source,
+            cwd=cwd,
+            depth=depth,
+            visited=visited,
+            read_remote_script=read_remote_script,
+        ):
             return True
-        try:
-            resolved = script_path.resolve(strict=False)
-        except (OSError, ValueError):
-            # OSError: unreadable/long paths. ValueError: embedded NUL byte
-            # from a binary's decoded contents tokenized as a path — a
-            # guarded path must never crash the guard (#76762).
-            resolved = script_path
-        if _is_cloud_placeholder_path(resolved):
-            return True
-        if resolved in visited:
-            continue
-        visited.add(resolved)
-        script_text, unsafe = _read_referenced_script(script_path)
-        if unsafe:
-            return True
-        if script_text is None and read_remote_script is not None:
-            # Local path missing; try the remote backend if one is available.
-            # The callback's output crosses the same trust boundary as a
-            # local read — sanitize it identically before it enters the
-            # recursion (binary skip + size fail-closed).
-            script_text, unsafe = _sanitize_remote_script_text(
-                read_remote_script(str(script_path))
-            )
-            if unsafe:
-                return True
-        if not script_text:
-            continue
-        # Relative references inside a script resolve against that script's
-        # directory, not the original command's cwd.
-        script_dir = _resolve_script_directory(str(resolved)) or cwd
-        if _contains_unsafe_gateway_action(
-            script_text,
-            cwd=script_dir,
-            depth=depth + 1,
+
+    for script_path in _iter_referenced_shell_scripts(
+        _mask_python_heredocs(command), cwd=cwd
+    ):
+        if _scan_referenced_script_path(
+            script_path,
+            cwd=cwd,
+            depth=depth,
             visited=visited,
             read_remote_script=read_remote_script,
         ):

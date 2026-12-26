@@ -472,12 +472,16 @@ class TestResumePendingSystemNote:
             "freshness gate must read from raw history, not agent_history"
         )
 
-        # Invariant 2+3: stale classification, no note injection
+        # Invariant 2+3: stale classification, no note injection.
+        # Pin the window (sibling test does the same): the production default
+        # is env/config-tunable (HERMES_AUTO_CONTINUE_FRESHNESS), and on hosts
+        # that raise it above 2h the stale fixture would read as fresh.
         result = _simulate_note_injection(
             history,
             "start a new task",
             resume_entry=None,
             agent_history=agent_history,
+            window_secs=3600,
         )
         assert result == "start a new task"
 

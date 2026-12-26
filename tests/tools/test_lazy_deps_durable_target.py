@@ -91,6 +91,12 @@ class TestAbiStamp:
         assert stamp.read_text().strip() == ld._python_abi_tag()
 
 
+    @pytest.mark.skipif(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        reason="root bypasses directory permission bits (CAP_DAC_OVERRIDE), "
+               "so a chmod 0500 parent is still writable and no error is "
+               "produced; this is a non-root guarantee only",
+    )
     def test_readonly_target_reports_error(self, tmp_path):
         # A path under a non-writable parent should surface a clean error,
         # not raise.

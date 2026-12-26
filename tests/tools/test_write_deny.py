@@ -93,3 +93,49 @@ class TestWriteAllowed:
         home = get_hermes_home()
         for name in ["auth.json", "config.yaml", "webhook_subscriptions.json"]:
             assert _is_write_denied(str(home / name)) is False, f"{name} should be writable"
+
+
+class TestWriteDenyDeviceTrees:
+    """sep25-devnodes-guard (BUNDLED_PATCH_SEP25_DEVNODES_WRITE_GUARD).
+
+    The atomic write path (mktemp + ``mv -f``) replaces device nodes with
+    regular files when a model targets e.g. ``/dev/null`` (live incidents
+    2026-09-24 / 2026-09-25, auditd: ``mv -f /dev/.hermes-tmp.* /dev/null``;
+    same root cause as the 21.09 weekly-job error). Kernel trees are denied
+    whole, ``/dev/shm`` is the carve-out, and existing special files
+    (device/FIFO/socket) are denied everywhere.
+    """
+
+    def test_dev_null_denied(self):
+        assert _is_write_denied("/dev/null") is True
+
+    def test_dev_zero_denied(self):
+        assert _is_write_denied("/dev/zero") is True
+
+    def test_dev_pts_denied(self):
+        assert _is_write_denied("/dev/pts/0") is True
+
+    def test_new_file_in_dev_denied(self):
+        # Not-yet-existing names inside /dev must be denied too: the
+        # atomic write would CREATE a regular file inside the device tree
+        # even when the target does not exist yet.
+        assert _is_write_denied("/dev/some-new-node") is True
+
+    def test_proc_sys_denied(self):
+        assert _is_write_denied("/proc/sys/kernel/hostname") is True
+        assert _is_write_denied("/sys/class/net/eth0/mtu") is True
+
+    def test_dev_shm_allowed(self):
+        # /dev/shm is plain tmpfs — regular files there are legitimate.
+        assert _is_write_denied("/dev/shm/handoff.json") is False
+        assert _is_write_denied("/dev/shm") is False
+
+    def test_existing_fifo_denied(self, tmp_path):
+        fifo = tmp_path / "pipe"
+        os.mkfifo(str(fifo))
+        assert _is_write_denied(str(fifo)) is True
+
+    def test_regular_files_still_writable(self, tmp_path):
+        target = tmp_path / "notes.txt"
+        target.write_text("hi")
+        assert _is_write_denied(str(target)) is False

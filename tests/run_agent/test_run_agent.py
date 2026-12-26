@@ -2572,6 +2572,42 @@ class TestHandleMaxIterations:
         kwargs = agent.client.chat.completions.create.call_args.kwargs
         assert "reasoning" not in kwargs.get("extra_body", {})
 
+    def test_summary_call_carries_bounded_timeout(self, agent):
+        """DEC24: the iteration-limit summary must not hang forever.
+
+        The shared OpenAI client is built with ``read=None`` so SSE streams can
+        idle; the summary call is NON-streaming on that same client, so an
+        upstream that never answers blocks the thread indefinitely while the
+        durable-turn lease refresher keeps renewing the turn lease (TTL 300 s).
+        The session then wedges: every later turn sits in
+        ``acquire_session_turn_lease`` and fails with "Transient agent
+        failure" (live dec23: Wedged-turn dump stuck in
+        ``summary_client.chat.completions.create``, 1798 s of downstream wait).
+
+        Both the first attempt and the retry must pass an explicit finite
+        ``timeout`` so the turn can settle with a text response instead of
+        holding the lease forever.
+        """
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(content=""),
+            _mock_response(content="Summary"),
+        ]
+        agent._cached_system_prompt = "You are helpful."
+
+        with patch("agent.relay_llm.complete_logical_call"):
+            result = agent._handle_max_iterations(
+                [{"role": "user", "content": "do stuff"}],
+                60,
+            )
+
+        assert result == "Summary"
+        assert agent.client.chat.completions.create.call_count == 2
+        for call in agent.client.chat.completions.create.call_args_list:
+            timeout = call.kwargs.get("timeout")
+            assert timeout is not None, "summary call must carry an explicit timeout"
+            assert isinstance(timeout, (int, float))
+            assert 0 < timeout <= 3600
+
     def test_summary_request_removes_orphan_tool_result(self, agent):
         """Regression: max-iterations summary request must NOT contain
         orphan tool results (tool_call_id with no matching assistant tool_call)."""
@@ -3179,6 +3215,49 @@ class TestRunConversation:
         assert result["final_response"] == "Got it"
         assert result["completed"] is True
         assert result["api_calls"] == 2
+
+    def test_empty_name_sentinel_does_not_burn_hallucination_strikes(self, agent):
+        """NOV26: blank provider tool names are OUR repair, not a model hallucination.
+
+        Three consecutive 'invalid_tool_call' calls must NOT stop the turn.
+        Before the fix they consumed the 3-strike budget and produced
+        'Model generated invalid tool call: invalid_tool_call'.
+        """
+        self._setup_agent(agent)
+        bad_tc = _mock_tool_call(name="invalid_tool_call", arguments="{}", call_id="c1")
+        resp_bad = _mock_response(
+            content="", finish_reason="tool_calls", tool_calls=[bad_tc]
+        )
+        resp_good = _mock_response(content="Recovered", finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [
+            resp_bad, resp_bad, resp_bad, resp_good
+        ]
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("do something")
+        assert result["final_response"] == "Recovered"
+        assert result["completed"] is True
+        assert agent._invalid_tool_retries == 0
+
+    def test_real_hallucination_still_halts_after_three_strikes(self, agent):
+        """Negative control: a genuinely invented tool name must still halt."""
+        self._setup_agent(agent)
+        bad_tc = _mock_tool_call(name="totally_made_up_tool", arguments="{}", call_id="c1")
+        resp_bad = _mock_response(
+            content="", finish_reason="tool_calls", tool_calls=[bad_tc]
+        )
+        agent.client.chat.completions.create.side_effect = [resp_bad] * 3
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("do something")
+        assert result["completed"] is False
+        assert "totally_made_up_tool" in result["final_response"]
 
     def test_reasoning_only_local_resumed_no_compression_triggered(self, agent):
         """Reasoning-only responses no longer trigger compression — prefill then accepted."""

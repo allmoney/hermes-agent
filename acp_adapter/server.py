@@ -1918,7 +1918,9 @@ class HermesACPAgent(acp.Agent):
         if queued_depth is not None:
             if self._conn:
                 update = acp.update_agent_message_text(
-                    f"Queued for the next turn. ({queued_depth} queued)"
+                    # SEP17_PENDING_COUNT_WORDING (acp): queued here means work
+                    # whose answer has not gone out yet — never a completed count.
+                    f"Queued for the next turn. ({queued_depth} still to answer)"
                 )
                 await self._conn.session_update(session_id, update)
             return PromptResponse(stop_reason="end_turn")
@@ -2551,7 +2553,8 @@ class HermesACPAgent(acp.Agent):
         with state.runtime_lock:
             state.queued_prompts.append(steer_text)
             depth = len(state.queued_prompts)
-        return f"No active turn — queued for the next turn. ({depth} queued)"
+        # SEP17_PENDING_COUNT_WORDING (acp): depth = not-yet-answered work.
+        return f"No active turn — queued for the next turn. ({depth} still to answer)"
 
     def _cmd_queue(self, args: str, state: SessionState) -> str:
         queued_text = args.strip()
@@ -2560,7 +2563,8 @@ class HermesACPAgent(acp.Agent):
         with state.runtime_lock:
             state.queued_prompts.append(queued_text)
             depth = len(state.queued_prompts)
-        return f"Queued for the next turn. ({depth} queued)"
+        # SEP17_PENDING_COUNT_WORDING (acp): depth = not-yet-answered work.
+        return f"Queued for the next turn. ({depth} still to answer)"
 
     def _cmd_version(self, args: str, state: SessionState) -> str:
         return f"Hermes Agent v{HERMES_VERSION}"

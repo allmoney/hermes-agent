@@ -370,6 +370,7 @@ def format_runtime_footer(
     base_url: Optional[str] = None,
     pool_model: Optional[str] = None,
     pool_base_url: Optional[str] = None,
+    pool_key_id: Optional[str] = None,
     knowledge_cutoff_config: Optional[str] = None,
     turn_seconds: Optional[float] = None,
 ) -> str:
@@ -416,7 +417,8 @@ def format_runtime_footer(
             if pool and not p:
                 p = "custom"
             if pool:
-                parts.append(f"🏁{p} (pool)")
+                _pool_key_label = f" key#{pool_key_id}" if pool_key_id else ""
+                parts.append(f"🏁{p}{_pool_key_label} (pool)")
             elif p and p != "custom":
                 parts.append(f"🏁{p}")
             elif base_url:
@@ -497,6 +499,7 @@ def build_footer_line(
     base_url: Optional[str] = None,
     pool_model: Optional[str] = None,
     pool_base_url: Optional[str] = None,
+    pool_key_id: Optional[str] = None,
     turn_seconds: Optional[float] = None,
 ) -> str:
     """Top-level entry point used by gateway/run.py.
@@ -527,6 +530,7 @@ def build_footer_line(
         base_url=base_url,
         pool_model=pool_model,
         pool_base_url=pool_base_url,
+        pool_key_id=pool_key_id,
         knowledge_cutoff_config=cfg.get("knowledge_cutoff"),
         turn_seconds=turn_seconds,
     )

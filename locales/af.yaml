@@ -238,6 +238,7 @@ gateway:
     title_rejected:        "\n⚠️ Titel verwerp: {error}"
     title_error_untitled:  "\n⚠️ {error} — sessie sonder titel begin."
     title_empty_untitled:  "\n⚠️ Titel is leeg na opruiming — sessie sonder titel begin."
+    queue_carried:         "\n\n📦 Oorgedra uit die vorige sessie: {count} taak(e) in die waglys — hulle bly in /queue en sal steeds uitgevoer word."
     tip:                   "\n✦ Wenk: {tip}"
 
   restart:

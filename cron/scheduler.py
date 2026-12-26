@@ -295,6 +295,20 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
             "quiet. Full details saved in cron output."
         )
 
+    # Wall-clock cap (sep22, HANDOFF_PATCH_SEP22_CRON_WALL_CLOCK_CAP): the
+    # scheduler's own total-runtime bound, so — like the inactivity watchdog
+    # above — it must be classified before the generic provider-timeout
+    # branch. Its text deliberately avoids "timed out"/"idle for" wording so
+    # the two scheduler-internal aborts stay distinguishable.
+    if "exceeded the wall-clock cap" in lower:
+        return (
+            f"⚠️ Cron '{job_name}' failed: the run hit its wall-clock cap "
+            "(default 1 hour) and was aborted — not a provider/fallback "
+            "issue. If it legitimately needs longer, raise the cap via the "
+            'job\'s "max_runtime_seconds" field or cron.max_runtime_seconds '
+            "in config.yaml. Full details saved in cron output."
+        )
+
     # Sibling scheduler-side timeout (#79768): the TERMINAL_CWD lock-wait
     # abort also phrases itself with "Timed out ..." and would fall through
     # to the generic provider-timeout branch below. Like the inactivity
@@ -1287,6 +1301,67 @@ def _cron_inactivity_seconds() -> float:
     except (ValueError, TypeError):
         logger.warning("Invalid HERMES_CRON_TIMEOUT=%r; using default 600s", raw)
         return 600.0
+
+
+_DEFAULT_CRON_WALL_CLOCK_LIMIT_SECONDS = 3600.0  # sep22 (HANDOFF_PATCH_SEP22_CRON_WALL_CLOCK_CAP)
+
+
+def _cron_wall_clock_seconds() -> float:
+    """Resolve the wall-clock cap for agent cron runs (sep22).
+
+    Order: per-job override (read by the caller) > env
+    HERMES_CRON_MAX_RUNTIME > config.yaml cron.max_runtime_seconds >
+    default 3600. 0 = unlimited. A *soft* wall-clock bound: the poll loop
+    aborts the run when elapsed >= cap, mirroring how the inactivity limit
+    is enforced (future.result is never awaited with a timeout). Mirrors
+    the _get_script_timeout resolution pattern (env then config).
+    """
+    raw = os.getenv("HERMES_CRON_MAX_RUNTIME", "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except (ValueError, TypeError):
+            logger.warning("Invalid HERMES_CRON_MAX_RUNTIME=%r; using config/default", raw)
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+        cron_cfg = cfg.get("cron", {}) if isinstance(cfg, dict) else {}
+        configured = cron_cfg.get("max_runtime_seconds")
+        if configured is not None:
+            cap = float(configured)
+            if cap > 0:
+                return cap
+    except Exception as exc:
+        logger.debug("Failed to load cron wall-clock cap from config: %s", exc)
+    return _DEFAULT_CRON_WALL_CLOCK_LIMIT_SECONDS
+
+
+def _resolve_cron_wall_clock_limit(job: Optional[dict]) -> Optional[float]:
+    """Resolve the effective wall-clock cap for a single cron run (sep22).
+
+    Order: per-job ``job["max_runtime_seconds"]`` > env
+    ``HERMES_CRON_MAX_RUNTIME`` > ``cron.max_runtime_seconds`` > the module
+    default (3600s = 1 hour).  A per-job value of 0 (or env 0) means
+    *unlimited* and resolves to None.
+
+    HANDOFF_PATCH_SEP22_CRON_WALL_CLOCK_CAP
+    """
+    if isinstance(job, dict):
+        raw = job.get("max_runtime_seconds")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw) if raw > 0 else None
+    limit = _cron_wall_clock_seconds()
+    if limit is None or limit <= 0:
+        return None
+    return float(limit)
+
+
+def _cron_wall_clock_exceeded(started_monotonic: float, limit: Optional[float]) -> bool:
+    """True once a run's wall-clock budget is spent (soft bound, sep22)."""
+    if limit is None:
+        return False
+    return (time.monotonic() - started_monotonic) >= limit
 
 
 def _cwd_lock_timeout_seconds() -> float:
@@ -2601,7 +2676,9 @@ def _deliver_result(
         # Keep the actual upstream model and provider, not llm-pool-model or
         # custom:llm-pool. The pool marker is separate and unambiguous.
         provider_label = domain or provider or "pool"
-        used_model = f"{used_model or 'unknown'} · 🏁{provider_label} (pool)"
+        _pool_key_id = job.get("_resolved_pool_key_id") or ""
+        _pool_key_label = f" key#{_pool_key_id}" if _pool_key_id else ""
+        used_model = f"{used_model or 'unknown'} · 🏁{provider_label}{_pool_key_label} (pool)"
     elif provider:
         used_model = f"{used_model or 'unknown'} ({provider})"
     elif job.get("no_agent"):
@@ -3962,6 +4039,11 @@ def _build_job_prompt(
 
     # Always prepend cron execution guidance so the agent knows how
     # delivery works and can suppress delivery when appropriate.
+    # HANDOFF_PATCH_NOV12_SILENT_VERBATIM: tell the agent the silence token is
+    # an ASCII API control code, not a translatable word.  Six Russian synonyms
+    # ([ТИХО], [ПРОПУСК], [ПАУЗА], [ГЛУХО], …) had already leaked to the operator
+    # as status lines by 2026-11-08; the marker list in response_filters.py only
+    # catches the leak after the fact.  Fixing the wording fixes the source.
     cron_hint = (
         "[IMPORTANT: You are running as a scheduled cron job. "
         "DELIVERY: Your final response will be automatically delivered "
@@ -3970,6 +4052,13 @@ def _build_job_prompt(
         "final response and the system handles the rest. "
         "SILENT: If there is genuinely nothing new to report, respond "
         "with exactly \"[SILENT]\" (nothing else) to suppress delivery. "
+        "The token is [SILENT] VERBATIM - it is an API control code, not a "
+        "word to translate. NEVER emit a Russian or any other-language "
+        "equivalent ([TIKHO], [GLUKHO], [PROPUSK], [PAUZA] and the like): "
+        "the delivery filter matches only the literal ASCII string [SILENT] "
+        "and would send your translation to the user as a status message. "
+        "If you are about to write a bracketed word meaning silence, write "
+        "[SILENT] instead - same brackets, ASCII letters. "
         "Never combine [SILENT] with content — either report your "
         "findings normally, or say [SILENT] and nothing more.]\n\n"
     )
@@ -5659,6 +5748,13 @@ def run_job(
         _cron_timeout = _cron_inactivity_seconds()
         _cron_inactivity_limit = _cron_timeout if _cron_timeout > 0 else None
         _POLL_INTERVAL = 5.0
+        # Wall-clock cap (HANDOFF_PATCH_SEP22_CRON_WALL_CLOCK_CAP): the
+        # inactivity limit above only catches a *stalled* run — a job that
+        # keeps calling tools can still burn many hours (job 611cd977cc8e ran
+        # 4h24m on 2026-09-19).  Soft total-runtime bound, resolved per-job
+        # job["max_runtime_seconds"] > env HERMES_CRON_MAX_RUNTIME >
+        # config cron.max_runtime_seconds > 3600s (1 hour); None = off.
+        _cron_wall_clock_limit = _resolve_cron_wall_clock_limit(job)
         # Keep the one-shot run_claim fresh while the run is alive (#62002):
         # the claim TTL is a dead-owner detector, but without a heartbeat a
         # run that legitimately outlives it (stream stall, laptop asleep
@@ -5710,8 +5806,9 @@ def run_job(
         _audit_t_start = time.monotonic()
         _cron_future = _cron_pool.submit(_cron_context.run, agent.run_conversation, prompt)
         _inactivity_timeout = False
+        _wall_clock_timeout = False
         try:
-            if _cron_inactivity_limit is None:
+            if _cron_inactivity_limit is None and _cron_wall_clock_limit is None:
                 # Unlimited — no inactivity watchdog, but a one-shot still
                 # needs its run_claim heartbeat, so poll instead of blocking.
                 if _is_oneshot or cancel_event is not None:
@@ -5740,7 +5837,8 @@ def run_job(
                         break
                     _abort_if_fire_claim_lost()
                     _heartbeat_run_claim_if_due()
-                    # Agent still running — check inactivity.
+                    # Agent still running — check inactivity and the
+                    # wall-clock cap (HANDOFF_PATCH_SEP22_CRON_WALL_CLOCK_CAP).
                     _idle_secs = 0.0
                     if hasattr(agent, "get_activity_summary"):
                         try:
@@ -5748,8 +5846,16 @@ def run_job(
                             _idle_secs = _act.get("seconds_since_activity", 0.0)
                         except Exception:
                             pass
-                    if _idle_secs >= _cron_inactivity_limit:
+                    if (
+                        _cron_inactivity_limit is not None
+                        and _idle_secs >= _cron_inactivity_limit
+                    ):
                         _inactivity_timeout = True
+                        break
+                    if _cron_wall_clock_exceeded(
+                        _audit_t_start, _cron_wall_clock_limit
+                    ):
+                        _wall_clock_timeout = True
                         break
         except Exception:
             _cron_pool.shutdown(wait=False, cancel_futures=True)
@@ -5783,6 +5889,19 @@ def run_job(
                 f"Cron job '{job_name}' idle for "
                 f"{int(_secs_ago)}s (limit {int(_cron_inactivity_limit)}s) "
                 f"— last activity: {_last_desc}"
+            )
+
+        if _wall_clock_timeout:
+            _wall_elapsed = time.monotonic() - _audit_t_start
+            logger.error(
+                "Job '%s' exceeded the wall-clock cap after %.0fs (limit %.0fs) "
+                "— aborting run",
+                job_name, _wall_elapsed, _cron_wall_clock_limit,
+            )
+            request_hard_interrupt(agent, "Cron job exceeded wall-clock cap")
+            raise TimeoutError(
+                f"Cron job '{job_name}' exceeded the wall-clock cap after "
+                f"{int(_wall_elapsed)}s (limit {int(_cron_wall_clock_limit)}s)"
             )
 
         # Guard against non-dict returns from run_conversation under error conditions
@@ -5824,6 +5943,22 @@ def run_job(
         # Strip leaked placeholder text that upstream may inject on empty completions.
         if final_response.strip() == "(No response generated)":
             final_response = ""
+        # sep25-empty-sentinel (P0): HANDOFF_PATCH_SEP25_EMPTY_SENTINEL_SOFTFAIL
+        # when the model produced no final text (LLM-pool exhaustion or per-turn
+        # timeouts) conversation_loop returns the literal
+        # "(empty)" sentinel.  The interactive gateway converts it (gateway/run.py);
+        # the cron path delivered it verbatim and still recorded the run as ok
+        # (19.09 incident, job 611cd977cc8e, alert "4h 24m").  Convert it into an
+        # explicit notice and flag the job so the soft-failure check below marks
+        # this run failed for the watchdog / failure_streak.
+        if final_response.strip() == "(empty)":
+            final_response = (
+                'Прогон завершился без финального ответа агента '
+                '(сентинел "(empty)": вероятно истощение LLM-пула или '
+                'таймауты модели). Прогон помечен как failure — '
+                'подробности в output-файле прогона.'
+            )
+            job["_empty_sentinel_run"] = True
         # Cron silence on abnormal empty turns.  The turn-completion explainer
         # (#34452) replaces a blank/empty model turn with a "⚠️ No reply: …"
         # string so interactive surfaces (CLI/gateway) explain why the box is
@@ -5913,6 +6048,10 @@ def run_job(
         job["_resolved_pool_base_url"] = (
             result.get("pool_base_url")
             or getattr(agent, "_pool_base_url", None)
+        )
+        job["_resolved_pool_key_id"] = (
+            result.get("pool_key_id")
+            or getattr(agent, "_pool_key_id", None)
         )
 
         # Emit one JSONL line per fire for usage audit.
@@ -6618,12 +6757,19 @@ def _run_one_job_body(
                 )
             return True
 
-        # Treat empty final_response as a soft failure so last_status
-        # is not "ok" — the agent ran but produced nothing useful.
-        # (issue #8585)
-        if success and not final_response.strip():
+        # sep25-empty-sentinel (P0): run_job flags the literal "(empty)" sentinel
+        # via job["_empty_sentinel_run"] after converting it to an explicit notice;
+        # the notice is non-empty text, so without this branch the run would still
+        # be recorded as ok (issue #8585 covers only the empty string).
+        _empty_sentinel_run = job.pop("_empty_sentinel_run", False)
+        if success and (not final_response.strip() or _empty_sentinel_run):
             success = False
-            error = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
+            error = (
+                "Agent finished with the '(empty)' sentinel (no final text; LLM "
+                "pool exhaustion or model timeouts) — explicit notice delivered"
+                if _empty_sentinel_run
+                else "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
+            )
 
         interrupted = _consume_interrupted_flag(job["id"], execution_token)
         if interrupted:

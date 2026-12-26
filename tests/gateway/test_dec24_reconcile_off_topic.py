@@ -96,6 +96,17 @@ def test_reconcile_skips_item_in_flight(spool):
     assert all(x["id"] != "inflight" for x in snapped.get("written", []))
 
 
+def test_retry_storm_other_task_is_not_continuation(spool):
+    task = "бери qtlib-идеи (издержки, лаг, ребаланс) в наши paper-стратегии"
+    other = '[Replying to: "Пункты 2–4 сделаны. Верификация честная"] следующая задача'
+    cap = "You've reached the maximum number of tool-calling iterations allowed."
+    assert spool._user_message_continues_task(task, "спасибо") is True
+    assert spool._user_message_continues_task(task, other) is False
+    assert spool._user_message_continues_task(task, cap) is False
+    same = '[Replying to: "qtlib"] бери qtlib-идеи дальше, ребаланс ещё не внесен'
+    assert spool._user_message_continues_task(task, same) is True
+
+
 def test_stale_metadata_start_does_not_block_reconcile(spool):
     """Устаревшая durable-метка queue_started_at не должна глушить сверку.
 

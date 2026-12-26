@@ -8490,15 +8490,30 @@ class AIAgent:
                             f"this session ({int(elapsed)}s)..."
                         )
 
+                # HANDOFF_PATCH_NOV25_LEASE_SOFT_INTERRUPT
+                # Ожидание lease обрывает только явный /stop (hard cancel).
+                # Мягкий interrupt — это новое сообщение в занятую сессию,
+                # а не отказ от хода: раньше он отменял ожидание и возвращал
+                # "Your message was not processed", теряя ввод пользователя.
+                def _lease_should_abort() -> bool:
+                    return _lease_should_abort_for(self)
+
+                def _park_lease_soft_interrupt() -> bool:
+                    return _park_soft_interrupt_for(self)
+
+                # HANDOFF_PATCH_NOV25_LEASE_DEFERRED_PROMPT: причина отказа
+                # нужна, чтобы мягкий interrupt не выдавался за таймаут.
+                _lease_reason: dict = {}
                 if not _turn_db.acquire_session_turn_lease(
                     session_id,
                     _durable_holder,
                     ttl_seconds=_lease_ttl,
                     wait_seconds=1800.0,
                     on_wait=_on_session_turn_lease_wait,
-                    should_abort=lambda: getattr(self, "_interrupt_requested", False),
+                    should_abort=_lease_should_abort,
+                    reason_out=_lease_reason,
                 ):
-                    if getattr(self, "_interrupt_requested", False):
+                    if _lease_should_abort():
                         logger.info(
                             "session turn lease wait aborted by interrupt: %s",
                             session_id,
@@ -8531,6 +8546,50 @@ class AIAgent:
                             self._interrupt_requested = False
                             self._interrupt_message = None
                         return interrupt_result
+
+                    # HANDOFF_PATCH_NOV25_LEASE_DEFERRED_PROMPT
+                    # Мягкий interrupt (новое сообщение в занятую сессию) — не
+                    # таймаут: нас прервали, а не истекли 1800 с. Раньше этот
+                    # случай падал в timeout-ветку и просил «отправьте заново»,
+                    # хотя текст уже был у нас. Сохраняем durable и обещаем
+                    # обработку вместо повторной отправки.
+                    if _lease_reason.get("reason") == "aborted" and bool(
+                        getattr(self, "_interrupt_requested", False)
+                    ):
+                        soft_text = getattr(self, "_interrupt_message", None)
+                        deferred_key = _stash_deferred_prompt(session_id, soft_text)
+                        if deferred_key:
+                            # Текст уже на диске: память чистим, иначе следующий
+                            # ход получит его дважды (redirect + файл).
+                            try:
+                                self.clear_interrupt()
+                            except Exception:
+                                self._interrupt_requested = False
+                                self._interrupt_message = None
+                        else:
+                            # Диск недоступен — оставляем последний шанс в памяти.
+                            _park_lease_soft_interrupt()
+                        deferred_msg = (
+                            "⏳ Сессия занята другим процессом. Сообщение "
+                            "сохранено и будет обработано, как только она "
+                            "освободится — отправлять заново не нужно."
+                        )
+                        logger.info(
+                            "session turn lease soft-interrupt deferred: %s key=%s",
+                            session_id,
+                            deferred_key,
+                        )
+                        relay_outcome = "deferred_waiting_for_session"
+                        return {
+                            "final_response": deferred_msg,
+                            "messages": list(conversation_history or []),
+                            "api_calls": 0,
+                            "completed": False,
+                            "interrupted": False,
+                            "deferred_waiting_for_session": True,
+                            "deferred_prompt_key": deferred_key,
+                            "session_id": session_id,
+                        }
                     # Fail closed like gateway TurnLeaseTimeoutError: do not
                     # enter load/run/flush, and surface a resend notice instead
                     # of a bare TimeoutError that looks like a hang.
@@ -8550,6 +8609,13 @@ class AIAgent:
                             "Failed to emit session turn lease timeout warning",
                             exc_info=True,
                         )
+                    # HANDOFF_PATCH_NOV25_LEASE_SOFT_INTERRUPT: даже при
+                    # таймауте ввод не выбрасываем — durable-снимок переживёт
+                    # ход, а память остаётся резервом, если диск недоступен.
+                    if not _stash_deferred_prompt(
+                        session_id, getattr(self, "_interrupt_message", None)
+                    ):
+                        _park_lease_soft_interrupt()
                     relay_outcome = "timed_out"
                     return {
                         "final_response": timeout_msg,
@@ -8568,6 +8634,11 @@ class AIAgent:
                 self._active_session_turn_lease_holder = _durable_holder
                 self._active_session_turn_lease_ttl_seconds = _lease_ttl
                 if _lease_waited:
+                    # HANDOFF_PATCH_NOV25_LEASE_SOFT_INTERRUPT: пока ждали
+                    # lease, пользователь мог прислать сообщение (мягкий
+                    # interrupt). Оно лежит в _interrupt_message — переносим
+                    # в pending redirect, иначе ввод исчезнет.
+                    _park_lease_soft_interrupt()
                     self._emit_status(
                         "Session is free; loading the latest transcript..."
                     )
@@ -8589,6 +8660,25 @@ class AIAgent:
                         include_row_ids=True,
                     )
 
+                # HANDOFF_PATCH_NOV25_LEASE_DEFERRED_PROMPT: ввод, сохранённый
+                # при занятой сессии, доезжает первым же ходом после
+                # освобождения lease — без повторной отправки пользователем.
+                try:
+                    _deferred_texts = _take_deferred_prompts(self.session_id)
+                except Exception:
+                    _deferred_texts = []
+                if _deferred_texts:
+                    conversation_history = list(conversation_history or [])
+                    for _deferred_text in _deferred_texts:
+                        conversation_history.append(
+                            {"role": "user", "content": _deferred_text}
+                        )
+                    logger.info(
+                        "deferred prompts recovered: %s count=%s",
+                        self.session_id,
+                        len(_deferred_texts),
+                    )
+
                 # Long model/tool/compression turns outlive a fixed TTL. Refresh
                 # in a daemon thread; holder-qualified UPDATE and DELETE fence a
                 # late refresher/release from a successor lease.
@@ -8597,7 +8687,33 @@ class AIAgent:
                     getattr(self, "_session_turn_lease_refresh_interval", 60.0)
                 )
 
+                def _is_transient_lease_lock(exc: BaseException) -> bool:
+                    # HANDOFF_PATCH_NOV22_LEASE_REFRESH_RETRY
+                    """True only for a transient SQLite lock, never a real loss.
+
+                    nov22: refresh_session_turn_lease writes through
+                    hermes_state._execute_write, which lets
+                    sqlite3.OperationalError("database is locked") escape
+                    straight from BEGIN IMMEDIATE/commit. Contention on a busy
+                    state.db is transient — with a 300s TTL refreshed every 60s
+                    the turn has several more attempts — so it must not
+                    hard-cancel the turn. Every other exception keeps the
+                    strict contract: stop rather than risk a forked transcript.
+                    """
+                    for klass in type(exc).__mro__:
+                        if klass.__name__ == "OperationalError" and klass.__module__ == "sqlite3":
+                            msg = str(exc).lower()
+                            return "locked" in msg or "busy" in msg
+                    cause = exc.__cause__
+                    if cause is not None and cause is not exc:
+                        return _is_transient_lease_lock(cause)
+                    return False
+
                 def _refresh_durable_turn_lease() -> None:
+                    # nov22: consecutive transient write failures (see the
+                    # except-branch below). Reset on every successful refresh.
+                    _lease_refresh_failures = 0
+
                     def _interrupt_turn(message: str) -> None:
                         nonlocal durable_turn_lease_interrupt_message
                         with durable_turn_lease_activity_lock:
@@ -8634,9 +8750,34 @@ class AIAgent:
                                     "the transcript."
                                 )
                                 return
-                        except Exception:
+                            _lease_refresh_failures = 0
+                        except Exception as _lease_exc:
                             if durable_turn_lease_stop.is_set():
                                 return
+                            # nov22 (evidence: errors.log 04:39/04:43/04:44 on
+                            # session 20261121_232700_76ac210e) — a single
+                            # "database is locked" from _execute_write called
+                            # self.interrupt(hard_cancel=True) and discarded the
+                            # in-flight turn; the user saw it as "ты бросил
+                            # задачу". This is TRANSIENT contention, not a lost
+                            # lease: TTL is 300s and this loop refreshes every
+                            # 60s, so one missed write leaves ~4 more chances.
+                            # Every other exception keeps the strict contract
+                            # (interrupt immediately) — tests pin both.
+                            if _is_transient_lease_lock(_lease_exc):
+                                _lease_refresh_failures += 1
+                                _backoff = min(2.0 * _lease_refresh_failures, 30.0)
+                                logger.warning(
+                                    "Failed to refresh session turn lease: %s "
+                                    "(transient db lock %d, retrying in %.0fs; "
+                                    "ttl=%.0fs)",
+                                    getattr(self, "session_id", None) or session_id,
+                                    _lease_refresh_failures, _backoff, _lease_ttl,
+                                    exc_info=True,
+                                )
+                                if durable_turn_lease_stop.wait(_backoff):
+                                    return
+                                continue
                             logger.warning(
                                 "Failed to refresh session turn lease: %s",
                                 getattr(self, "session_id", None) or session_id,
@@ -9060,6 +9201,120 @@ def main(
             print(f"\n⚠️ Failed to save sample: {e}")
     
     print("\n👋 Agent execution completed!")
+
+
+# HANDOFF_PATCH_NOV25_LEASE_SOFT_INTERRUPT
+# Модульные хелперы ожидания session-turn lease. Вынесены из метода, чтобы
+# регресс-тест проверял поведение, а не читал исходник регуляркой.
+# HANDOFF_PATCH_NOV25_LEASE_DEFERRED_PROMPT
+# Durable-снимок входящего сообщения, которое пришло, пока сессию держал другой
+# процесс. `_pending_redirect` живёт в памяти агента: если ход после interrupt
+# завершается, текст исчезает. Файл на сессию переживает и ход, и процесс.
+def _deferred_prompt_path(session_id: Any) -> Path:
+    # Только буквы/цифры/-/_ : точка в имени файла даёт «..»-артефакты и на
+    # некоторых ФС ведёт себя как разделитель. Идентификатор сессии — не путь.
+    safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in str(session_id))
+    return Path(get_hermes_home()) / "state" / "deferred-prompts" / f"{safe or 'unknown'}.jsonl"
+
+
+def _stash_deferred_prompt(session_id: Any, text: Any) -> Optional[str]:
+    """Сохранить текст на диск; вернуть ключ записи или None."""
+    payload = str(text or "").strip()
+    if not payload or not session_id:
+        return None
+    path = _deferred_prompt_path(session_id)
+    record = {
+        "key": uuid.uuid4().hex,
+        "session_id": str(session_id),
+        "text": payload[:16000],
+        "created_at": datetime.now().astimezone().isoformat(),
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        return record["key"]
+    except Exception:
+        logger.warning("deferred prompt stash failed", exc_info=True)
+        return None
+
+
+def _take_deferred_prompts(session_id: Any) -> list[str]:
+    """Забрать сохранённые тексты сессии; файл удаляется только после чтения.
+
+    Порядок «прочитали → удалили» выбран намеренно: сбой между шагами даёт
+    повторную доставку (дубль виден и правится), обратный порядок терял бы ввод.
+    """
+    path = _deferred_prompt_path(session_id)
+    if not session_id or not path.exists():
+        return []
+    texts: list[str] = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except Exception:
+                    continue
+                text = str((item or {}).get("text") or "").strip()
+                if text:
+                    texts.append(text)
+    except Exception:
+        logger.warning("deferred prompt read failed", exc_info=True)
+        return []
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except Exception:
+        logger.warning("deferred prompt cleanup failed", exc_info=True)
+    return texts
+
+
+def _lease_should_abort_for(agent: Any) -> bool:
+    """Ждать lease перестаём только на явном /stop (hard cancel).
+
+    ``_interrupt_requested`` — общий сигнал: его ставит и /stop, и обычное
+    новое сообщение в занятую сессию (gateway зовёт ``interrupt(text)`` без
+    ``hard_cancel``). Трактовка его как отмены теряла ввод: пользователь
+    получал "Your message was not processed".
+    """
+    hard = getattr(agent, "_hard_interrupt_requested", None)
+    if hard is None:
+        # Старый инстанс без Event: прежнее поведение, fail-safe.
+        return bool(getattr(agent, "_interrupt_requested", False))
+    return bool(hard.is_set())
+
+
+def _park_soft_interrupt_for(agent: Any) -> bool:
+    """Текст мягкого interrupt → ``_pending_redirect``; True если запаркован.
+
+    ``conversation_loop`` забирает pending redirect как "User correction
+    during the turn", поэтому сообщение доходит до модели, а не исчезает.
+    При hard cancel (явный /stop) не паркуем — пользователь отменил сам.
+    """
+    text = getattr(agent, "_interrupt_message", None)
+    if not text or _lease_should_abort_for(agent):
+        return False
+
+    def _apply() -> None:
+        prev = getattr(agent, "_pending_redirect", None)
+        agent._pending_redirect = f"{prev}\n\n{text}" if prev else text
+        agent._interrupt_requested = False
+        agent._interrupt_message = None
+
+    lock = getattr(agent, "_pending_redirect_lock", None)
+    if lock is not None:
+        with lock:
+            _apply()
+    else:
+        _apply()
+    return True
 
 
 if __name__ == "__main__":

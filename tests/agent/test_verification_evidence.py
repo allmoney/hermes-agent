@@ -350,3 +350,114 @@ def test_windows_backslash_ad_hoc_script_path_is_matched(tmp_path, monkeypatch):
     assert result is not None, (
         "Windows backslash path should be matched via posix=False fallback"
     )
+
+
+def test_fresh_evidence_from_another_session_clears_stale(tmp_path, monkeypatch):
+    """oct25: a newer passing run recorded under a different session must clear
+    'stale' for the workspace.
+
+    Real failure: an interactive session edited a file (last_edit_at bumped),
+    then a *cron* session ran the tests green. Because state was keyed strictly
+    on (session_id, root), the interactive session kept comparing its own old
+    event against the newer edit and reported 'stale' forever — the recurring
+    "stale pytest from /root/family-budget-bot" report.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    project = tmp_path / "proj"
+    project.mkdir()
+    _python_project(project)
+
+    # Interactive session: evidence, then an edit that invalidates it.
+    record_terminal_result(
+        command="python3 -m pytest tests",
+        cwd=project,
+        session_id="interactive",
+        exit_code=0,
+        output="3 passed",
+    )
+    mark_workspace_edited(
+        session_id="interactive",
+        cwd=project,
+        paths=[str(project / "pyproject.toml")],
+    )
+    assert verification_status(session_id="interactive", cwd=project)["status"] == "stale"
+
+    # Cron session re-runs the suite in the same workspace — same root, new key.
+    record_terminal_result(
+        command="python3 -m pytest tests",
+        cwd=project,
+        session_id="cron_abc",
+        exit_code=0,
+        output="3 passed",
+    )
+
+    for sid in ("interactive", "cron_abc"):
+        assert verification_status(session_id=sid, cwd=project)["status"] == "passed"
+
+
+def test_edit_after_cross_session_evidence_is_still_stale(tmp_path, monkeypatch):
+    """The fix must not mask a genuine regression: an edit made AFTER the
+    newest evidence in the workspace has to invalidate it again."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    project = tmp_path / "proj"
+    project.mkdir()
+    _python_project(project)
+
+    record_terminal_result(
+        command="python3 -m pytest tests",
+        cwd=project,
+        session_id="interactive",
+        exit_code=0,
+        output="3 passed",
+    )
+    record_terminal_result(
+        command="python3 -m pytest tests",
+        cwd=project,
+        session_id="cron_abc",
+        exit_code=0,
+        output="3 passed",
+    )
+    assert verification_status(session_id="interactive", cwd=project)["status"] == "passed"
+
+    mark_workspace_edited(
+        session_id="interactive",
+        cwd=project,
+        paths=[str(project / "pyproject.toml")],
+    )
+    assert verification_status(session_id="interactive", cwd=project)["status"] == "stale"
+
+
+def test_cross_session_evidence_does_not_trust_stale_path_versions(tmp_path, monkeypatch):
+    """The borrowed evidence must not be re-validated against OUR path versions.
+
+    If session A edited a file and session B's passing run is adopted, the
+    version check has to use the digests B verified — otherwise A's older
+    verified_paths_json would either mask a real change or (worse) fail closed
+    on files A never ran, turning 'passed' into a phantom 'stale'.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    project = tmp_path / "proj"
+    project.mkdir()
+    _python_project(project)
+    target = project / "pyproject.toml"
+
+    # A verifies the file, then edits it -> its recorded digest goes stale.
+    record_terminal_result(
+        command="python3 -m pytest tests",
+        cwd=project,
+        session_id="A",
+        exit_code=0,
+        output="3 passed",
+    )
+    target.write_text("[tool.pytest.ini_options]\n# edited after A's run\n")
+
+    # B runs after the edit: its own evidence carries the CURRENT digest.
+    record_terminal_result(
+        command="python3 -m pytest tests",
+        cwd=project,
+        session_id="B",
+        exit_code=0,
+        output="3 passed",
+    )
+
+    assert verification_status(session_id="B", cwd=project)["status"] == "passed"

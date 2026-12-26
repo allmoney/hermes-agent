@@ -130,7 +130,7 @@ def build_write_approval_paths(home: str) -> set[str]:
 
 
 def _classify_write_denial(path: str) -> Optional[str]:
-    """Return ``'credential'``, ``'safe_root'``, or ``None`` if writes are allowed."""
+    """Return ``'credential'``, ``'safe_root'``, ``'device_tree'``, ``'special_file'``, or ``None`` if writes are allowed."""
     home = os.path.realpath(os.path.expanduser("~"))
     resolved = os.path.realpath(os.path.expanduser(str(path)))
 
@@ -141,6 +141,34 @@ def _classify_write_denial(path: str) -> Optional[str]:
     # the ``.ssh/`` directory prefix below doesn't swallow the config file.
     if resolved in build_write_approval_paths(home):
         return None
+
+    # sep25-devnodes-guard (BUNDLED_PATCH_SEP25_DEVNODES_WRITE_GUARD):
+    # Kernel virtual filesystems and the device tree are never valid
+    # targets for the generic file tools. The atomic write path (temp
+    # file + ``mv -f``) REPLACES a device node with a regular file when
+    # a model targets e.g. ``/dev/null`` (live incidents 2026-09-24 and
+    # 2026-09-25, auditd: mv -f /dev/.hermes-tmp.* /dev/null; healed
+    # each time by dev-nodes-integrity-watchdog; same root cause as the
+    # 21.09 weekly-job error). Deny BEFORE the credential checks below
+    # so no HERMES_WRITE_SAFE_ROOT override can re-open it. ``/dev/shm``
+    # (plain tmpfs) is the one carve-out.
+    if resolved == "/dev/shm" or resolved.startswith("/dev/shm" + os.sep):
+        pass
+    elif (
+        resolved in ("/dev", "/proc", "/sys")
+        or resolved.startswith(("/dev" + os.sep, "/proc" + os.sep, "/sys" + os.sep))
+    ):
+        return "device_tree"
+
+    # Refuse to overwrite an existing special file (device node, FIFO,
+    # socket) anywhere on the filesystem: the atomic write path's
+    # ``mv -f`` would replace it with a regular file. Regular files and
+    # directories pass through untouched.
+    try:
+        if os.path.exists(resolved) and not os.path.isfile(resolved) and not os.path.isdir(resolved):
+            return "special_file"
+    except OSError:
+        pass
 
     if resolved in build_write_denied_paths(home):
         return "credential"
@@ -207,6 +235,19 @@ def get_write_denied_error(path: str, *, verb: str = "Write") -> Optional[str]:
     denial = _classify_write_denial(path)
     if denial is None:
         return None
+    if denial == "device_tree":
+        return (
+            f"{verb} denied: '{path}' is inside a kernel virtual filesystem "
+            "(/dev, /proc, /sys). File-tool writes replace device nodes with "
+            "regular files (BUNDLED_PATCH_SEP25_DEVNODES_WRITE_GUARD); only "
+            "/dev/shm is writable."
+        )
+    if denial == "special_file":
+        return (
+            f"{verb} denied: '{path}' is a special file (device node, FIFO, "
+            "or socket). The atomic write path would replace it with a "
+            "regular file (BUNDLED_PATCH_SEP25_DEVNODES_WRITE_GUARD)."
+        )
     if denial == "safe_root":
         roots_display = os.pathsep.join(sorted(get_safe_write_roots()))
         return (
