@@ -105,8 +105,20 @@ def _make_running_parent() -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_internal_event_does_not_interrupt_busy_session() -> None:
-    """The async-delegation completion must not abort the active turn."""
+async def test_internal_event_does_not_interrupt_busy_session(monkeypatch, tmp_path) -> None:
+    """The async-delegation completion must not abort the active turn.
+
+    dec28: and it must not be spliced into the user's pending text either —
+    the runner now queues internal events through the gateway FIFO (a separate
+    pending turn) instead of letting the base adapter merge_text them.
+    """
+    import gateway.queued_prompt_spool as qps
+
+    monkeypatch.setattr(qps, "_path", lambda: tmp_path / "queued_prompts.json")
+    monkeypatch.setattr(
+        qps, "_audit_path", lambda: tmp_path / "queued_prompts.audit.jsonl",
+    )
+
     runner = _make_runner()
     runner._busy_input_mode = "interrupt"  # the default that caused the bug
     adapter = _make_adapter()
@@ -118,9 +130,10 @@ async def test_internal_event_does_not_interrupt_busy_session() -> None:
 
     handled = await runner._handle_active_session_busy_message(event, sk)
 
-    # Returns False so the base adapter silently queues the internal event
-    # as a cascading next turn — it must NOT be handled-with-interrupt here.
-    assert handled is False
+    # Handled by the runner now: internal event goes through the durable FIFO
+    # as its own pending turn (never merged into a user pending message).
+    assert handled is True
+    assert adapter._pending_messages.get(sk) is event
     # The active turn must survive.
     parent.interrupt.assert_not_called()
     # No "⚡ Interrupting current task" (or any) ack for a synthetic event.

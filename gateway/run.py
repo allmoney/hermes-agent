@@ -9298,6 +9298,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     str(getattr(queued_event, "message_id", "") or "")
                     or (str(_reply_anchor) if _reply_anchor is not None else None)
                 ),
+                # dec28: вложения тоже durable — иначе фото без подписи
+                # переживает /q только текстом (пустым).
+                media_urls=list(getattr(queued_event, "media_urls", None) or []),
+                media_types=list(getattr(queued_event, "media_types", None) or []),
             )
             if getattr(queued_event, "metadata", None) is None:
                 queued_event.metadata = {}
@@ -11119,11 +11123,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # never splices into a running turn. Plugin events carry untrusted
         # payload text, so queue those through the gateway FIFO to keep their
         # security metadata separate from pending user input.
-        if getattr(event, "internal", False) and not event.allow_gateway_control:
+        if getattr(event, "internal", False):
+            # dec28: fall-through в base adapter склеивал synthetic-текст с
+            # pending-сообщением пользователя (merge_pending_message_event
+            # merge_text=True): «<текст юзера>\n[ASYNC DELEGATION COMPLETE …]»
+            # (живой случай: восстановленное фото-сообщение + завершение
+            # async-делегации). Внутренние события (async-delegation /
+            # background-process completion, plugin-инъекции) идут через
+            # gateway FIFO отдельным pending-turn'ом — без interrupt и склейки.
             self._queue_or_replace_pending_event(session_key, event)
             return True
-        if getattr(event, "internal", False):
-            return False
 
         _busy_state = self._peek_session_state(session_key)
         running_agent = _busy_state.turn.agent if _busy_state else None

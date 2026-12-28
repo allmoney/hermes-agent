@@ -342,7 +342,9 @@ def clear_started(item_id: str | None, *, reason: str = "") -> bool:
 
 def enqueue(*, session_key: str, text: str, source: dict[str, Any],
             metadata: dict[str, Any] | None = None,
-            platform_message_id: str | None = None) -> str:
+            platform_message_id: str | None = None,
+            media_urls: list[str] | None = None,
+            media_types: list[str] | None = None) -> str:
     """Persist one queue item and return its stable id.
 
     ``platform_message_id`` (OCT14_PMID_DEDUP) is the inbound platform
@@ -401,6 +403,14 @@ def enqueue(*, session_key: str, text: str, source: dict[str, Any],
                     "text": text, "source": safe_source,
                     "metadata": safe_metadata,
                     "created_at": time.time()}
+            # dec28: вложения переживают очередь/рестарт. Раньше /q хранил
+            # только текст: фото без подписи восстановить было нельзя.
+            _m_urls = [str(u) for u in (media_urls or []) if u]
+            _m_types = [str(t) for t in (media_types or []) if t]
+            if _m_urls:
+                item["media_urls"] = _m_urls
+            if _m_types:
+                item["media_types"] = _m_types
             if _pmid is not None:
                 item["platform_message_id"] = str(_pmid)
             items.append(item)
@@ -1413,6 +1423,8 @@ def carry_over_requeue(runner: Any, items: list[dict[str, Any]]) -> int:
             quoted_text = metadata.get("quoted_message_text")
             event = MessageEvent(text=str(item.get("text") or ""),
                                  source=source, metadata=metadata,
+                                 media_urls=[str(u) for u in (item.get("media_urls") or [])],
+                                 media_types=[str(t) for t in (item.get("media_types") or [])],
                                  message_id=str(anchor) if anchor is not None else None,
                                  reply_to_message_id=str(quoted_id) if quoted_id is not None else None,
                                  reply_to_text=str(quoted_text) if quoted_text is not None else None,
@@ -1677,6 +1689,8 @@ def restore_into_runner(runner: Any, session_key: str | None = None) -> int:
             # delivery replies to the user's original task message again.
             event = MessageEvent(text=str(item.get("text") or ""),
                                  source=source, metadata=metadata,
+                                 media_urls=[str(u) for u in (item.get("media_urls") or [])],
+                                 media_types=[str(t) for t in (item.get("media_types") or [])],
                                  message_id=str(restored_reply_anchor) if restored_reply_anchor is not None else None,
                                  reply_to_message_id=str(restored_quoted_id) if restored_quoted_id is not None else None,
                                  reply_to_text=str(restored_quoted_text) if restored_quoted_text is not None else None,

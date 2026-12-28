@@ -69,9 +69,21 @@ def _append(record: dict) -> bool:
         return False
 
 
-def _wid(platform: str, chat_id: str, message_id: str, text: str) -> str:
-    raw = f"{platform}|{chat_id}|{message_id}|{text}".encode("utf-8", "replace")
-    return hashlib.sha256(raw).hexdigest()[:24]
+def _wid(platform: str, chat_id: str, message_id: str, text: str,
+         media_urls: list | None = None) -> str:
+    """Стабильный id записи WAL.
+
+    dec28: вложения входят в id. Раньше два разных фото с пустой подписью в
+    одну секунду (message_id не у всех платформ есть, text совпадает) давали
+    один id, и вторая запись выглядела «уже обслуженной» первой. Текст-only
+    сообщения сохраняют прежний id (суффикса нет), чтобы старые записи WAL и
+    их served-пары оставались валидными.
+    """
+    raw = f"{platform}|{chat_id}|{message_id}|{text}"
+    media = sorted(str(u) for u in (media_urls or []) if u)
+    if media:
+        raw += "|" + hashlib.sha256("\n".join(media).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:24]
 
 
 def record_ingress(event, source) -> str | None:
@@ -80,7 +92,13 @@ def record_ingress(event, source) -> str | None:
         return None
     try:
         text = getattr(event, "text", None) or ""
-        if not text.strip():
+        # dec28: вложения без подписи — полноценное сообщение. Раньше
+        # `if not text.strip(): return None` выбрасывал его из WAL, и при
+        # idle-timeout восстанавливать было нечего (живой случай: фото с
+        # двумя картинками и пустой подписью, 09.12).
+        media_urls = [str(u) for u in (getattr(event, "media_urls", None) or []) if u]
+        media_types = [str(t) for t in (getattr(event, "media_types", None) or []) if t]
+        if not text.strip() and not media_urls:
             return None
         # Служебные события и slash-команды — не пользовательские задачи.
         # Команды (/q, /new …) обрабатываются синхронно и сами durable
@@ -93,7 +111,7 @@ def record_ingress(event, source) -> str | None:
         platform = str(getattr(getattr(source, "platform", ""), "value", "") or "")
         chat_id = str(getattr(source, "chat_id", "") or "")
         message_id = str(getattr(event, "message_id", "") or "")
-        wid = _wid(platform, chat_id, message_id, text)
+        wid = _wid(platform, chat_id, message_id, text, media_urls)
         # DEC10_WAL_SERVED: id должен переживать пересборку события из очереди
         # (busy-путь кладёт event в очередь, а на выходе может быть другой
         # объект без _inbound_wal_id). metadata копируется вместе с событием.
@@ -113,6 +131,8 @@ def record_ingress(event, source) -> str | None:
             "message_id": message_id,
             "reply_to_id": str(getattr(event, "reply_to_message_id", "") or ""),
             "text": text,
+            "media_urls": media_urls,
+            "media_types": media_types,
         })
         return wid if ok else None
     except Exception:
@@ -145,14 +165,17 @@ def wid_for_event(event, source=None) -> str | None:
     try:
         src = source if source is not None else getattr(event, "source", None)
         text = getattr(event, "text", None) or ""
-        if not text.strip():
+        # dec28: медиа-без-подписи тоже имеет запись в WAL — её id считается
+        # с media_urls (как в record_ingress), иначе served не найдёт ingress.
+        media_urls = [str(u) for u in (getattr(event, "media_urls", None) or []) if u]
+        if not text.strip() and not media_urls:
             return None
         platform = str(getattr(getattr(src, "platform", ""), "value", "") or "")
         chat_id = str(getattr(src, "chat_id", "") or "")
         message_id = str(getattr(event, "message_id", "") or "")
         if not message_id:
             return None
-        return _wid(platform, chat_id, message_id, text)
+        return _wid(platform, chat_id, message_id, text, media_urls)
     except Exception:
         return None
 
