@@ -578,6 +578,13 @@ def mark_served(
                 item["served_exit_reason"] = str(exit_reason)
             if session_id:
                 item["served_session_id"] = str(session_id)
+            # dec28: помеченный served больше не «в работе» — снимаем durable
+            # метку старта. Иначе у закрытых записей остаётся queue_started_at,
+            # и панель рисует 🔒 у уже отданных задач (живой замер: 8 таких).
+            _md = item.get("metadata")
+            if isinstance(_md, dict):
+                _md.pop("queue_started_at", None)
+            _in_flight.discard(str(item_id))
             changed = True
             break
         if changed:
@@ -759,6 +766,24 @@ def _topical_overlap(prompt: str, answer: str) -> bool:
     return len(hits) >= 2
 
 
+def _topical_gate_vacuous(prompt: str) -> bool:
+    """True, когда overlap ничего не доказывает: отличительных токенов ≤ 1.
+
+    DEC28_SHORT_PROMPT_TOPICAL: «Чини», «доделай», «коммить», «делай а+б» дают
+    один отличительный токен (или ноль). Требовать его в ответе — значит
+    гарантированно отказывать: живой замер 28.12 — 23 из 121 задачи с ≤1
+    токеном, 1335 записей reconcile_skipped:off_topic_answer за сутки, и
+    элемент висит «начата» навсегда. Для таких коротких промптов ответ
+    признаётся по ФАКТУ: он уже прошёл остальные гейты reconcile (не stub, не
+    progressive-реплика, идёт после этой задачи до следующего сообщения
+    пользователя, один ответ закрывает ровно одну задачу).
+    """
+    toks = _reconcile_tokens(prompt)
+    if not toks:
+        return True
+    return len([t for t in toks if t not in _RECONCILE_GENERIC_TOKENS]) <= 1
+
+
 
 def _user_message_continues_task(task: str, message: str) -> bool:
     """DEC24_RETRY_STORM_SAME_TASK.
@@ -780,7 +805,14 @@ def _user_message_continues_task(task: str, message: str) -> bool:
         or "maximum number of tool-calling iterations" in head
     ):
         return False
-    if low.startswith("[replying to:") and not _topical_overlap(task, raw):
+    if (
+        low.startswith("[replying to:")
+        and not _topical_overlap(task, raw)
+        # DEC28_SHORT_PROMPT_TOPICAL: у задачи с ≤1 отличительным токеном
+        # («доделай», «Чини») overlap недоказуем — [Replying to: …] после
+        # ответа считаем продолжением разговора, а не новой темой.
+        and not _topical_gate_vacuous(task)
+    ):
         return False
     return True
 
@@ -955,7 +987,7 @@ def reconcile_delivered(
                         session_id=str(hit[1] or session_key),
                     )
                     continue
-                if not _topical_overlap(text, _ans_text):
+                if not _topical_overlap(text, _ans_text) and not _topical_gate_vacuous(text):
                     _audit(
                         "reconcile_skipped",
                         str(item.get("id")),
@@ -964,6 +996,19 @@ def reconcile_delivered(
                         session_id=str(hit[1] or session_key),
                     )
                     continue
+                if not _topical_overlap(text, _ans_text):
+                    # DEC28_SHORT_PROMPT_TOPICAL: промпт короче доказательной
+                    # длины («Чини», «доделай») — ответ признан по факту,
+                    # остальные гейты (stub / progressive / boundary /
+                    # один-ответ-одна-задача) уже пройдены. Пишем в аудит,
+                    # чтобы такие закрытия были видны отдельно от overlap.
+                    _audit(
+                        "reconcile_short_prompt_accepted",
+                        str(item.get("id")),
+                        reason="topical_gate_vacuous",
+                        exit_reason=f"msg={_ans_id}",
+                        session_id=str(hit[1] or session_key),
+                    )
                 try:
                     _dup_row = con.execute(
                         "SELECT COUNT(*), MAX(id) FROM messages WHERE role = 'assistant' "
