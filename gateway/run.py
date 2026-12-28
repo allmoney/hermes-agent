@@ -9388,13 +9388,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if last and now - last < 30:
             return None
         state.turn.busy_ack_ts = now
+        # dec28: называем ПРИЧИНУ, если она известна (TurnState.start_phase).
+        # Без неё пользователь две минуты видит «initializing» и не понимает,
+        # что это сжатие истории, а не зависший старт (инцидент 28.12 07:47).
+        _phase_reason = {
+            "compressing_session": (
+                "сжимаю историю сессии — на большой истории это занимает минуты"
+            ),
+            "waiting_for_slot": "жду освобождения слота сессии (параллельный ход)",
+        }.get((getattr(state.turn, "start_phase", "") or "").strip(), "")
+        _detail = f"initializing — {_phase_reason}" if _phase_reason else "initializing"
         if (event.get_command() or "") == "q":
             return (
-                "⏳ Принял — агент ещё запускается (initializing). "
+                f"⏳ Принял — агент ещё запускается ({_detail}). "
                 "Задача в очереди, пойдёт следующей, как только слот освободится."
             )
         return (
-            "⏳ Принял — агент ещё запускается (initializing). "
+            f"⏳ Принял — агент ещё запускается ({_detail}). "
             "Сообщение пойдёт следующим, как только слот освободится."
         )
 
@@ -20233,6 +20243,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # stale unwind can't release a newer turn's lease.
         _lease_registry = getattr(self, "_turn_leases", None)
         if _lease_registry is not None:
+            # dec28: пока ждём чужой ход (alias-ключ пишет в тот же
+            # session_id), turn.agent уже sentinel — пусть _pending_start_ack
+            # скажет «жду слот», а не голое «initializing».
+            _slot_phase_turn = self._session_state(_quick_key).turn
+            _slot_phase_turn.start_phase = "waiting_for_slot"
             try:
                 _lease_token = await _lease_registry.acquire(
                     session_entry.session_id,
@@ -20254,11 +20269,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # method. Restore the tokens here before propagating the rejection
                 # to outer dispatch, or this early exit leaks task-local identity.
                 self._clear_session_env(_session_env_tokens)
+                _slot_phase_turn.start_phase = ""
                 raise
             if _lease_token is not None:
                 _lease_state = self._session_state(_quick_key).turn
                 _lease_state.lease_token = _lease_token
                 _lease_state.lease_generation = run_generation
+            _slot_phase_turn.start_phase = ""
 
         # A turn only becomes durable recovery work after it owns (or has
         # explicitly degraded past) the per-session lease.  Marking before the
@@ -20514,6 +20531,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 _needs_compress = False
 
                 if _needs_compress:
+                    # dec28: пока сжимаем историю до старта агента, слот занят
+                    # sentinel-ом — ack входящих должен называть причину
+                    # («сжимаю историю»), а не только «initializing».
+                    # Снимается после блока (см. ниже).
+                    self._session_state(_quick_key).turn.start_phase = "compressing_session"
                     logger.info(
                         "Session hygiene: %s messages, ~%s tokens (%s) — auto-compressing "
                         "(threshold: %s%% of %s = %s tokens)",
@@ -21042,6 +21064,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         logger.warning(
                             "Session hygiene auto-compress failed: %s", e
                         )
+
+        # dec28: фаза «сжимаю историю» снята (или её и не было) — дальше идёт
+        # обычный старт агента. Читает _pending_start_ack (TurnState.start_phase).
+        try:
+            self._session_state(_quick_key).turn.start_phase = ""
+        except Exception:
+            pass
 
         # First-message onboarding -- only on the very first interaction ever.
         # Delivered on the current user message (sidecar), NOT the ephemeral

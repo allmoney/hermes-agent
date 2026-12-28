@@ -67,6 +67,13 @@ class TurnState:
     lease: Any = None
     # Last busy-ack timestamp (debounce; 0.0 = never acked).
     busy_ack_ts: float = 0.0
+    # dec28: фаза инициализации, пока agent is _AGENT_PENDING_SENTINEL.
+    # Значения: "compressing_session" (идёт session-hygiene сжатие истории),
+    # "waiting_for_slot" (ждём turn-lease — alias-ключ пишет в тот же
+    # session_id), "" — обычный старт. Читает _pending_start_ack, чтобы
+    # подтверждение называло причину, а не только «initializing»: инцидент
+    # 28.12 — 2-минутное сжатие 331K-истории выглядело как вечный запуск.
+    start_phase: str = ""
     # Held turn-lease token + the run generation that acquired it.  The old
     # ``_turn_lease_tokens`` dict was keyed by (session_key, generation) so a
     # stale unwind could never free a newer turn's lease; the pair encoding
@@ -85,6 +92,7 @@ class TurnState:
         self.started_ts = 0.0
         self.lease = None
         self.busy_ack_ts = 0.0
+        self.start_phase = ""
 
 
 @dataclass
