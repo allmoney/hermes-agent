@@ -161,3 +161,12 @@ def test_short_prompt_replying_to_counts_as_continuation():
         "почини reconcile в queued_prompt_spool",
         "[Replying to: \"другое\"]\n\nдавай про другое",
     ) is False
+
+
+def test_instruction_verbs_are_not_topical_tokens(spool=None):
+    """DEC28: «доделай/продолжай/коммить» — не тема задачи (2-й живой случай)."""
+    from gateway import queued_prompt_spool as s
+
+    assert s._reconcile_tokens("ты задачу если не доделал - доделай") == set()
+    assert s._topical_gate_vacuous("ты задачу если не доделал - доделай") is True
+    assert s._reconcile_tokens("почини reconcile в queued_prompt_spool")
