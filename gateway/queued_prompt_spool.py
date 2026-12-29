@@ -1373,6 +1373,19 @@ def requeue_items(items: list[dict[str, Any]]) -> int:
             item_id = str(item.get("id") or "")
             if not item_id or item_id in known:
                 continue
+            # DEC29_REQUEUE_CLEARS_STARTED: элемент вернулся в ledger — он
+            # больше не «в работе».  Durable-метку queue_started_at снимал
+            # только clear_started (3 call-site в run.py), а requeue_items
+            # (carry-over, /new, /reset) её не трогал: замер 28.12 — 106
+            # незавершённых записей с меткой и без единого
+            # requeued_after_failure; панель /q рисовала 🔒 у задач, которые
+            # просто ждут, а janitor (DEC17_SPOOL_STARTED_GUARD) считал их
+            # занятыми.  requeue_count НЕ растёт: возврат — не retry хода.
+            metadata = item.get("metadata")
+            if isinstance(metadata, dict) and metadata.get("queue_started_at"):
+                metadata.pop("queue_started_at", None)
+                metadata["requeued_at"] = time.time()
+            _in_flight.discard(item_id)
             current.append(item)
             known.add(item_id)
             added += 1
