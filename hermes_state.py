@@ -3755,9 +3755,23 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         self._conn = _connect_tracked_db(
             str(self.db_path),
             check_same_thread=False,
-            timeout=1.0,
+            timeout=float(self._WRITE_PATIENCE_S),
             isolation_level=None,
         )
+        # DEC27_PATCH:reopen-lock-patience:v1
+        # timeout=1.0 was inherited from the nov06 reopen and is the ONLY
+        # writer path with no busy retry: the normal write path waits
+        # _WRITE_PATIENCE_S (20s) and the transcript path
+        # _TRANSCRIPT_WRITE_PATIENCE_S (60s), but a reopened connection got
+        # 1.0s and a single attempt.  On a 6.35 GB WAL database with 332
+        # enabled crons (10 of them every minute) each close() issues a
+        # PASSIVE wal_checkpoint, so a sibling process holds the write lock
+        # for whole seconds.  Live defect: "SessionDB was used after
+        # close()" at 04:29:51 2026-12-27 was followed 0.5s later by
+        # session_persistence_failed and the user-facing "No reply: session
+        # storage was busy".  Give the reopen the same jittered patience as
+        # the write path (the init-time lock-patience loop below already
+        # covers the case where the DB itself refuses to open).
         self._conn.row_factory = sqlite3.Row
         self._wal_active = (
             apply_wal_with_fallback(self._conn, db_label="state.db") == "wal"
