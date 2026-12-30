@@ -429,9 +429,19 @@ def ack(item_id: str | None) -> None:
 
 
 # HANDOFF_PATCH_SEP11_RESULT_CONTRACT: narrow queue-ack success predicate
+# DEC30_PROVIDER_STUB_MARKERS: санитизированные ответы об ошибке провайдера
+# (см. gateway/run.py:_gateway_provider_error_reply, dec13) начинаются
+# «⚠️ Провайдер не отдал ответ…» / «⚠️ Модель вернула нечитаемый ответ…».
+# Ни одного из этих префиксов не было ни в этом регексе, ни в
+# _STUB_ANSWER_MARKERS: ход с 502 «No enabled LLM keys pass admission
+# thresholds» считался УСПЕШНЫМ ответом (живой замер 30.12: 3 записи /q
+# закрыты после такого хода).
 _PROVIDER_ERROR_FINAL_RE = re.compile(
     r"^\s*(?:⚠️\s*)?(?:provider\s+error|provider\s+authentication\s+failed|"
-    r"the\s+model\s+provider\s+is\s+rate-limiting|the\s+model\s+server\s+is\s+not\s+responding)\b",
+    r"the\s+model\s+provider\s+is\s+rate-limiting|the\s+model\s+server\s+is\s+not\s+responding|"
+    r"the\s+model\s+provider\s+rejected\s+the\s+request|provider\s+rate\s+limit|"
+    r"провайдер\s+не\s+отдал\s+ответ|"
+    r"модель\s+вернула\s+нечитаемый\s+ответ)\b",
     re.IGNORECASE,
 )
 
@@ -670,6 +680,19 @@ _STUB_ANSWER_MARKERS = (
     "Error code: 429",
     "Error code: 502",
     "Error code: 503",
+    # DEC30_PROVIDER_STUB_MARKERS: санитизированные формы ответа об ошибке
+    # провайдера (gateway.run:_gateway_provider_error_reply) и «нечитаемый»
+    # ответ фильтра degenerate-output. До них в списке были только сырые
+    # англ. формы — русский санитайзер их не содержал.
+    "Провайдер не отдал ответ",
+    "Модель вернула нечитаемый ответ",
+    "No enabled LLM keys",
+    "All keys exhausted",
+    "Provider rate limit",
+    "Provider authentication failed",
+    "The model provider is rate-limiting",
+    "The model provider rejected the request",
+    "The model server is not responding",
 )
 
 _RECONCILE_STOPWORDS = frozenset({
@@ -1087,6 +1110,35 @@ def reconcile_delivered(
                         done += 1
                         break
                     continue
+                # DEC30_REOPEN_STAYS_OPEN: переоткрытая запись не закрывается
+                # заново ответом, который старше reopen. В dup-ветке такая
+                # защита уже была (DEC24), а в обычной — нет: после reopen
+                # элемент немедленно возвращался в served по тому же самому
+                # старому ответу (живой замер 30.12: 3 записи).
+                try:
+                    _reopened_at = float((item.get("metadata") or {}).get("reopened_at") or 0)
+                except (TypeError, ValueError):
+                    _reopened_at = 0.0
+                if _reopened_at:
+                    _ans_ts = 0.0
+                    try:
+                        _ans_ts_row = con.execute(
+                            "SELECT timestamp FROM messages WHERE id = ?",
+                            (_ans_id,),
+                        ).fetchone()
+                        if _ans_ts_row and _ans_ts_row[0] is not None:
+                            _ans_ts = float(_ans_ts_row[0])
+                    except Exception:
+                        _ans_ts = 0.0
+                    if _ans_ts and _ans_ts < _reopened_at:
+                        _audit(
+                            "reconcile_skipped",
+                            str(item.get("id")),
+                            reason="answer_predates_reopen",
+                            exit_reason=f"msg={_ans_id}",
+                            session_id=str(hit[1] or session_key),
+                        )
+                        continue
                 if mark_served(
                     str(item.get("id")),
                     reason="reconciled_delivered_transcript",
