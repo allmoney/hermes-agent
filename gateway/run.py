@@ -2820,6 +2820,11 @@ def _own_policy_open_startup_violation(config) -> Optional[str]:
 # between the guard check and actual agent creation.
 _AGENT_PENDING_SENTINEL = object()
 
+
+class _HygieneRunSuperseded(Exception):
+    """DEC29_STOP_CANCELS_HYGIENE: run generation invalidated (stop/new) while
+    session hygiene was waiting for compression."""
+
 # Conversation-scoped per-session state registry (legacy contract).
 # The state itself now lives in ``SessionState.conversation`` (see
 # gateway/session_state.py) and boundaries clear it structurally via
@@ -20530,6 +20535,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 )
                                 _needs_compress = False
 
+                # DEC29_HYGIENE_DEFER_PENDING: не начинать многоминутное сжатие
+                # истории, пока в очереди сессии ждёт сообщение — иначе ответ на
+                # queued-сообщение стоит за гигиеной (28.12: 2 минуты ожидания).
+                # Контекст всё равно дожмёт сам агент (preflight threshold 0.7),
+                # а аварийный порог по числу сообщений (_HARD_MSG_LIMIT) не
+                # откладывается никогда.
+                if _needs_compress and _msg_count < _HARD_MSG_LIMIT:
+                    try:
+                        _hyg_pending_queue = int(self._queue_depth(session_key)) + int(
+                            self._durable_queue_depth(session_key)
+                        )
+                    except Exception:
+                        _hyg_pending_queue = 0
+                    if _hyg_pending_queue > 0:
+                        logger.info(
+                            "Session hygiene: deferred \u2014 %d pending queue item(s) "
+                            "for %s (~%s tokens, %s msgs); agent preflight will compress",
+                            _hyg_pending_queue,
+                            session_entry.session_id,
+                            f"{_approx_tokens:,}",
+                            _msg_count,
+                        )
+                        _needs_compress = False
+
                 if _needs_compress:
                     # dec28: пока сжимаем историю до старта агента, слот занят
                     # sentinel-ом — ack входящих должен называть причину
@@ -20606,7 +20635,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 # the cached prompt, make the persisted result
                                 # deliberately stale for every real gateway surface.
                                 _hyg_agent.platform = _GATEWAY_HYGIENE_PLATFORM
-                                _hyg_cleanup_deferred = False
+                                _hyg_cleanup_deferred = [False]
                                 try:
                                     # Gateway hygiene runs before the user turn
                                     # starts and already owns the session binding.
@@ -20643,6 +20672,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                             commit_fence=_hyg_commit_fence,
                                         ),
                                     )
+                                    # DEC29_STOP_CANCELS_HYGIENE: реестр
+                                    # активных hygiene-сжатий, чтобы /stop
+                                    # и /new могли отменить воркер до
+                                    # коммита, а не ждать 600 с потолка.
+                                    _hyg_registry = getattr(self, "_hygiene_fences", None)
+                                    if not isinstance(_hyg_registry, dict):
+                                        _hyg_registry = {}
+                                        self._hygiene_fences = _hyg_registry
+                                    _hyg_registry[_quick_key] = {
+                                        "fence": _hyg_commit_fence,
+                                        "future": _hyg_future,
+                                        "agent": _hyg_agent,
+                                        "generation": run_generation,
+                                        "cleanup_deferred": _hyg_cleanup_deferred,
+                                    }
                                     try:
                                         # Progress-aware wait: the timeout is an
                                         # INACTIVITY budget, not a total one. The
@@ -20657,6 +20701,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                         # the turn forever.
                                         _hyg_wait_started = time.monotonic()
                                         while True:
+                                            # DEC29_STOP_CANCELS_HYGIENE:
+                                            # /stop или /new поднимает
+                                            # generation — воркер не должен
+                                            # держать слот до 600-секундного
+                                            # потолка.
+                                            if not self._is_session_run_current(
+                                                _quick_key, run_generation
+                                            ):
+                                                raise _HygieneRunSuperseded(
+                                                    "run generation invalidated "
+                                                    "during session hygiene"
+                                                )
                                             # #76354 S3: charge the idle budget
                                             # from the LAST PROGRESS event, not
                                             # from the start of this wait slice —
@@ -20731,7 +20787,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                                 _hyg_agent,
                                                 context="session hygiene timeout",
                                             )
-                                            _hyg_cleanup_deferred = True
+                                            _hyg_cleanup_deferred[0] = True
                                             if _hyg_failure_cooldown_seconds >= 0:
                                                 _hyg_cooldown = await asyncio.to_thread(
                                                     _hygiene_cooldown_for_failure,
@@ -20790,6 +20846,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                                     _werr,
                                                 )
                                             raise
+                                    except _HygieneRunSuperseded:
+                                        _hyg_commit_fence.revoke_commit_admission()
+                                        if not _hyg_cleanup_deferred[0]:
+                                            self._defer_agent_cleanup_until_future_done(
+                                                _hyg_future,
+                                                _hyg_agent,
+                                                context="session hygiene superseded",
+                                            )
+                                            _hyg_cleanup_deferred[0] = True
+                                        logger.info(
+                                            "Session hygiene compression for session %s "
+                                            "superseded by a new run generation — "
+                                            "aborting wait",
+                                            session_entry.session_id,
+                                        )
+                                        raise
                                     except BaseException:
                                         # #76354 F2: non-timeout unwind while the
                                         # detached hygiene worker may still run —
@@ -20800,13 +20872,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                         # hook) BEFORE the host unwinds so the
                                         # worker can never commit later.
                                         _hyg_commit_fence.revoke_commit_admission()
-                                        if not _hyg_cleanup_deferred:
+                                        if not _hyg_cleanup_deferred[0]:
                                             self._defer_agent_cleanup_until_future_done(
                                                 _hyg_future,
                                                 _hyg_agent,
                                                 context="session hygiene unwind",
                                             )
-                                            _hyg_cleanup_deferred = True
+                                            _hyg_cleanup_deferred[0] = True
                                         raise
 
                                     # _compress_context ends the old session and creates
@@ -21055,11 +21127,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                     # rebuilds its system prompt from current
                                     # SOUL.md, memory, and skills.
                                     self._evict_cached_agent(session_key)
-                                    if not _hyg_cleanup_deferred:
+                                    _hyg_reg = getattr(self, "_hygiene_fences", None)
+                                    if isinstance(_hyg_reg, dict):
+                                        _hyg_reg.pop(_quick_key, None)
+                                    if not _hyg_cleanup_deferred[0]:
                                         await self._cleanup_agent_resources_off_loop(
                                             _hyg_agent, context="session hygiene"
                                         )
 
+                    except _HygieneRunSuperseded:
+                        # DEC29_STOP_CANCELS_HYGIENE: /stop или /new уже
+                        # подняли generation — штатный выход; ниже сработает
+                        # обычная проверка _is_session_run_current.
+                        logger.info(
+                            "Session hygiene: compression wait aborted by "
+                            "stop/new for session %s",
+                            session_entry.session_id,
+                        )
                     except Exception as e:
                         logger.warning(
                             "Session hygiene auto-compress failed: %s", e
@@ -28207,6 +28291,38 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         _generation_at_interrupt = self._invalidate_session_run_generation(
             session_key, reason=invalidation_reason
         )
+        # DEC29_STOP_CANCELS_HYGIENE: hygiene-воркер живёт в executor'е и
+        # держит слот до 600-секундного потолка. /stop и /new обязаны
+        # отменить его до коммита — иначе поздно проснувшаяся сводка
+        # перепишет сессию.
+        _hyg_entry = (getattr(self, "_hygiene_fences", None) or {}).get(session_key)
+        if isinstance(_hyg_entry, dict):
+            _hyg_fence = _hyg_entry.get("fence")
+            _hyg_future = _hyg_entry.get("future")
+            _hyg_agent = _hyg_entry.get("agent")
+            _hyg_flag = _hyg_entry.get("cleanup_deferred")
+            if _hyg_fence is not None:
+                try:
+                    _hyg_fence.revoke_commit_admission()
+                    _hyg_fence.try_cancel_before_commit()
+                    _hyg_fence.release_cancelled_compression_lock()
+                except Exception:
+                    pass
+            if (
+                isinstance(_hyg_flag, list)
+                and not _hyg_flag[0]
+                and _hyg_future is not None
+                and _hyg_agent is not None
+            ):
+                try:
+                    self._defer_agent_cleanup_until_future_done(
+                        _hyg_future,
+                        _hyg_agent,
+                        context="session hygiene stop",
+                    )
+                    _hyg_flag[0] = True
+                except Exception:
+                    pass
         if _process_task_id and _process_baseline is not None:
             threading.Thread(
                 target=_reap_gateway_turn_processes,
