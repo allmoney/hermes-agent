@@ -10928,11 +10928,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 for key in security_metadata_keys
             )
         )
-        if same_security_context and (
-            getattr(existing, "message_type", None) == MessageType.PHOTO
-            or event.message_type == MessageType.PHOTO
-            or bool(getattr(existing, "media_urls", None))
-            or bool(getattr(event, "media_urls", None))
+        # DEC31_DRAIN_PHOTO_DURABLE: в drain RAM-merge фото в head-слот
+        # терялся при выходе процесса — слот не переживает рестарт. В drain
+        # фото/медиа идут отдельным durable-элементом FIFO (спул+вложения).
+        if (
+            same_security_context
+            and not getattr(self, "_draining", False)
+            and (
+                getattr(existing, "message_type", None) == MessageType.PHOTO
+                or event.message_type == MessageType.PHOTO
+                or bool(getattr(existing, "media_urls", None))
+                or bool(getattr(event, "media_urls", None))
+            )
         ):
             # Preserve photo-burst / media-merge semantics for the head slot.
             merge_pending_message_event(
@@ -11023,6 +11030,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if self._draining:
             adapter = self._adapter_for_source(event.source)
             if not adapter:
+                # DEC31_DRAIN_BUSY_NO_ADAPTER: без адаптера сообщение молча
+                # терялось — return True до записи в durable-спул. В drain
+                # ставим в очередь всегда: адаптер отключается при остановке.
+                self._queue_or_replace_pending_event(session_key, event)
                 return True
 
             reply_anchor = self._reply_anchor_for_event(event)
@@ -18064,6 +18075,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         event,
                         merge_text=True,
                     )
+                else:
+                    # DEC31_DRAIN_SENTINEL_DURABLE: sentinel + drain + нет
+                    # адаптера — текст раньше молча терялся (merge только
+                    # с живым адаптером). FIFO-помощник пишет в durable-спул
+                    # и терпит adapter=None.
+                    self._queue_or_replace_pending_event(_quick_key, event)
                 # HANDOFF_PATCH_DEC04_PENDING_START_ACK: слот захвачен, но ход
                 # ещё не стартовал (initializing). Молчаливый return None
                 # оставлял пользователя без подтверждения — он видел только
