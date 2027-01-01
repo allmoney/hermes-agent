@@ -31272,8 +31272,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 # (session-level id к моменту флаша уже указывает
                                 # на более новое входящее — dec16 67-минутный
                                 # хвост FIFO). Нет anchor'а — шлём без цитаты.
+                                # DEC31_QUEUED_FIRST_OWN_ANCHOR: текст — ответ хода,
+                                # который только что завершился, и его anchor —
+                                # event_message_id (живой случай 01.01: 223218,
+                                # «поправь всё»). pending anchor (223225) — это
+                                # СЛЕДУЮЩИЙ элемент FIFO («цитируешь не ту задачу»),
+                                # поэтому он только fallback, когда своего нет.
                                 reply_to_message_id=_queued_item_reply_anchor(
-                                    _queued_delivery_anchor,
+                                    event_message_id or _queued_delivery_anchor,
                                     # DEC11_USER_REPLY_WINS: явный reply
                                     # пользователя сильнее anchor'а очереди.
                                     # DEC13_NO_SELF_QUOTE: но не если он
@@ -31306,7 +31312,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                         text_already_delivered=False,
                                         deliver_media=False,
                                         reply_to_message_id=_queued_item_reply_anchor(
-                                            _queued_delivery_anchor,
+                                            event_message_id or _queued_delivery_anchor,
                                             _queued_user_reply_to(pending_event, source),
                                         ),
                                         suppress_reply=False,
