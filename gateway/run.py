@@ -22054,11 +22054,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # `hidden_reasoning_incomplete` early path.
             if agent_persisted and getattr(event, "message_id", None):
                 try:
-                    _stamped = await self.async_session_store.stamp_platform_message_id(
-                        session_entry.session_id,
-                        str(event.message_id),
-                        None,
+                    # JAN01_PMID_STAMP_CONTENT: без content UPDATE брал самую
+                    # свежую user-строку с NULL pmid — а в этот момент строка
+                    # ЭТОГО хода агентом ещё не записана, и id уезжал на
+                    # предыдущий ход (живой случай 01.01: mid=223267 лёг на
+                    # строку 12:00, а строка 12:09 осталась NULL). Матчим по
+                    # content и коротко ретраим, пока строка не появится.
+                    _stamp_content = (
+                        persist_user_message
+                        if persist_user_message is not None
+                        else message_text
                     )
+                    _stamped = False
+                    for _attempt in range(5):
+                        _stamped = await self.async_session_store.stamp_platform_message_id(
+                            session_entry.session_id,
+                            str(event.message_id),
+                            _stamp_content,
+                        )
+                        if _stamped:
+                            break
+                        await asyncio.sleep(0.2)
                     logger.warning(
                         "OCT15_PMID_STAMP: mid=%s sess=%s stamped=%s",
                         event.message_id, session_entry.session_id, _stamped,
