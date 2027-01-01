@@ -31283,6 +31283,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             # ``event_message_id`` here shipped a neighbouring
                             # task's message id as reply_to and the answer
                             # quoted an unrelated message (dec10 user report).
+                            # JAN01_NO_NEIGHBOUR_ANCHOR: если у завершившегося
+                            # хода своего id нет (восстановленный элемент без
+                            # pmid), pending anchor НЕ подставляем — уходим без
+                            # цитаты. Живой случай 01.01 14:57: ответ про
+                            # «сгенерируй новый и включи крон» процитировал
+                            # 224404 — сообщение, пришедшее секундой позже.
+                            _first_own_anchor = _queued_item_reply_anchor(
+                                event_message_id,
+                                _queued_user_reply_to(pending_event, source),
+                            )
                             _queued_first_send = await self._deliver_queued_first_response(
                                 first_response,
                                 source=_queued_delivery_source,
@@ -31300,22 +31310,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 # DEC31_QUEUED_FIRST_OWN_ANCHOR: текст — ответ хода,
                                 # который только что завершился, и его anchor —
                                 # event_message_id (живой случай 01.01: 223218,
-                                # «поправь всё»). pending anchor (223225) — это
-                                # СЛЕДУЮЩИЙ элемент FIFO («цитируешь не ту задачу»),
-                                # поэтому он только fallback, когда своего нет.
-                                reply_to_message_id=_queued_item_reply_anchor(
-                                    event_message_id or _queued_delivery_anchor,
-                                    # DEC11_USER_REPLY_WINS: явный reply
-                                    # пользователя сильнее anchor'а очереди.
-                                    # DEC13_NO_SELF_QUOTE: но не если он
-                                    # ответил на наше же сообщение.
-                                    _queued_user_reply_to(pending_event, source),
-                                ),
-                                # DEC11_CURRENT_ANCHOR_WINS: anchor текущего
-                                # inbound'а (B) важнее queue_reply_anchor (A):
-                                # ответ адресован именно B. Anchor очереди —
-                                # только fallback, когда текущего нет.
-                                suppress_reply=False,
+                                # «поправь всё»).
+                                # JAN01_NO_NEIGHBOUR_ANCHOR: pending anchor
+                                # (следующий элемент FIFO) — не fallback вовсе:
+                                # он про задачу, которой ещё не отвечали.
+                                reply_to_message_id=_first_own_anchor,
+                                # Без своего anchor'а suppress_reply обязателен:
+                                # иначе helper внутри себя подставит
+                                # queue_reply_anchor из metadata (это anchor
+                                # следующего элемента) — та же чужая цитата.
+                                suppress_reply=_first_own_anchor is None,
                             )
                             # DEC25_UNDELIVERED_NOT_DELIVERED: an unconfirmed
                             # first response used to be logged and abandoned
@@ -31336,11 +31340,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                         event_message_id=_queued_delivery_anchor,
                                         text_already_delivered=False,
                                         deliver_media=False,
-                                        reply_to_message_id=_queued_item_reply_anchor(
-                                            event_message_id or _queued_delivery_anchor,
-                                            _queued_user_reply_to(pending_event, source),
-                                        ),
-                                        suppress_reply=False,
+                                        reply_to_message_id=_first_own_anchor,
+                                        suppress_reply=_first_own_anchor is None,
                                     )
                                 except Exception as _q_retry_err:
                                     logger.warning(

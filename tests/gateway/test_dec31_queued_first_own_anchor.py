@@ -32,11 +32,13 @@ def test_no_anchor_means_no_quote():
 
 
 def test_wiring_prefers_completed_turn_anchor():
-    """Проводка: в точке флаша первым идёт event_message_id, pending — fallback."""
+    """Проводка: в точке флаша первым идёт event_message_id (JAN01: без pending-fallback)."""
     import gateway.run as run_module
 
     source = inspect.getsource(run_module)
     assert "DEC31_QUEUED_FIRST_OWN_ANCHOR" in source
-    assert "event_message_id or _queued_delivery_anchor" in source
-    # Оба вызова (первый и retry) используют свой anchor хода.
-    assert source.count("event_message_id or _queued_delivery_anchor") >= 2
+    assert "JAN01_NO_NEIGHBOUR_ANCHOR" in source
+    # Свой anchor хода — единственный источник; anchor следующего элемента
+    # очереди в выборе цитаты не участвует (см. test_jan01_no_neighbour_anchor).
+    assert "_first_own_anchor = _queued_item_reply_anchor(" in source
+    assert source.count("reply_to_message_id=_first_own_anchor") >= 2

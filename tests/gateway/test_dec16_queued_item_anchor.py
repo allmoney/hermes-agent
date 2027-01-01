@@ -37,8 +37,10 @@ def test_wiring_queued_delivery_uses_item_anchor():
 
     source = inspect.getsource(run_module)
     assert "HANDOFF_PATCH_DEC16_QUEUED_ITEM_ANCHOR" in source
-    assert "reply_to_message_id=_queued_item_reply_anchor(" in source
+    # JAN01: результат хелпера кладётся в _first_own_anchor (без pending-fallback).
+    assert "_first_own_anchor = _queued_item_reply_anchor(" in source
+    assert "reply_to_message_id=_first_own_anchor" in source
     # Сессионный приоритет в этой ветке больше не используется.
-    idx = source.index("reply_to_message_id=_queued_item_reply_anchor(")
+    idx = source.index("_first_own_anchor = _queued_item_reply_anchor(")
     window = source[max(0, idx - 900):idx]
     assert "_queued_first_reply_anchor(" not in window
