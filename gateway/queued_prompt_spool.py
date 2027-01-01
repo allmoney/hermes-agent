@@ -724,10 +724,20 @@ _RECONCILE_GENERIC_TOKENS = frozenset({
 })
 
 
+# DEC30_STUB_SHAPE (jan01): заглушка — это ФОРМА, а не «слова где-то в
+# тексте».  Подстрочный поиск по первым 300 символам ловил содержательный
+# отчёт, который цитирует «⚠️ Провайдер не отдал ответ…» как часть разбора
+# (живой пример — отчёт 30.12 «Проверил три подозрительных закрытия»), и такой
+# ответ никогда не засчитывался.  Санитизированные ответы шлюза ВСЕГДА
+# начинаются с маркера (после опционального ⚠️/пробелов/разметки) — проверяем
+# префикс, а не вхождение.
+_STUB_LEAD_CHARS = " \t\r\n*_#>•·-—⚠️❗"
+
+
 def _is_stub_answer(text: str) -> bool:
     """True для служебных заглушек, которые нельзя считать ответом на задачу."""
-    head = (text or "")[:300]
-    return any(marker in head for marker in _STUB_ANSWER_MARKERS)
+    head = (text or "").lstrip(_STUB_LEAD_CHARS)[:300].lower()
+    return any(head.startswith(marker.lower()) for marker in _STUB_ANSWER_MARKERS)
 
 
 # DEC24_PROGRESSIVE_REPLY: «ответ есть» ≠ «задача закрыта».

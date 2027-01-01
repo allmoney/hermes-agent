@@ -49,6 +49,17 @@ def test_real_answer_is_not_stub():
     ) is False
 
 
+def test_report_quoting_stub_is_not_stub():
+    """jan01: отчёт, цитирующий заглушку, — ответ, а не заглушка (форма, не слова)."""
+    text = (
+        "## Что нашёл\n\n"
+        "Аудит дал 4 подозрительных: сообщение «⚠️ Провайдер не отдал ответ: "
+        "No enabled LLM keys pass admission thresholds» — это санитизированная "
+        "ошибка провайдера, а не ответ на задачу."
+    )
+    assert spool._is_stub_answer(text) is False
+
+
 @pytest.mark.parametrize(
     "final",
     [
