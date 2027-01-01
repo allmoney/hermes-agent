@@ -18018,6 +18018,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     event, _cmd_def_inner, _quick_key, source,
                 )
 
+            effective_busy_input_mode = self._effective_busy_input_mode(source)
+
+            # DEC31_DRAIN_EARLY_STOP: проверка остановки идёт ДО веток, которые
+            # пишут только в память (фото-merge в head-слот, telegram-grace,
+            # PENDING_SENTINEL). В drain процесс уходит, RAM-слот не переживает
+            # рестарт — сообщение обязано попасть в durable-спул
+            # (_queue_or_replace_pending_event), как в busy-handler.
+            if self._draining:
+                queue_during_drain = self._queue_during_drain_enabled(
+                    effective_busy_input_mode
+                )
+                if queue_during_drain:
+                    self._queue_or_replace_pending_event(_quick_key, event)
+                return (
+                    f"⏳ Gateway {self._status_action_gerund()} — queued for the next turn after it comes back."
+                    if queue_during_drain
+                    else f"⏳ Gateway is {self._status_action_gerund()} and is not accepting another turn right now."
+                )
+
             if event.message_type == MessageType.PHOTO:
                 logger.debug("PRIORITY photo follow-up for session %s — queueing without interrupt", _quick_key)
                 adapter = self._adapter_for_source(source)
@@ -18025,7 +18044,6 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     merge_pending_message_event(adapter._pending_messages, _quick_key, event)
                 return None
 
-            effective_busy_input_mode = self._effective_busy_input_mode(source)
             _telegram_followup_grace = float(
                 os.getenv("HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS", "3.0")
             )
@@ -18086,17 +18104,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # оставлял пользователя без подтверждения — он видел только
                 # прогресс-бар «Working — N min — initializing» (04.12 07:47 UTC).
                 return self._pending_start_ack(_quick_key, event)
-            if self._draining:
-                queue_during_drain = self._queue_during_drain_enabled(
-                    effective_busy_input_mode
-                )
-                if queue_during_drain:
-                    self._queue_or_replace_pending_event(_quick_key, event)
-                return (
-                    f"⏳ Gateway {self._status_action_gerund()} — queued for the next turn after it comes back."
-                    if queue_during_drain
-                    else f"⏳ Gateway is {self._status_action_gerund()} and is not accepting another turn right now."
-                )
+            # DEC31_DRAIN_EARLY_STOP: drain-проверка перенесена выше (до
+            # фото/grace/sentinel-веток) — здесь её больше нет.
             if effective_busy_input_mode == "queue":
                 logger.debug("PRIORITY queue follow-up for session %s", _quick_key)
                 self._queue_or_replace_pending_event(_quick_key, event)
