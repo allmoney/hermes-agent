@@ -9666,8 +9666,17 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 turn_lease_holder=turn_lease_holder,
                 turn_lease_ttl_seconds=turn_lease_ttl_seconds,
             )
+            # JAN01_TAIL_DEDUPE: после компакции/перезагрузки истории список
+            # пересобирается (новые dict-объекты, маркеры сняты) — identity-скан
+            # не находит префикс, и весь хвост транскрипта уходит в БД заново
+            # (живой замер 01.01: 2.35 млн из 3.23 млн строк — точные дубли,
+            # 72.5 %). Сравниваем точные копии с хвостом сессии и не пишем их
+            # повторно. Только assistant/tool: user-«делай» дважды — легитим.
+            _fresh = self._drop_tail_duplicates(conn, session_id, messages)
+            if not _fresh:
+                return 0
             inserted, tool_calls_total = self._insert_message_rows(
-                conn, session_id, messages
+                conn, session_id, _fresh
             )
             # One aggregated counter update for the whole batch.
             if tool_calls_total > 0:
@@ -9929,6 +9938,68 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             ).fetchone()
 
         return row[0] if row else None
+
+    def _drop_tail_duplicates(self, conn, session_id: str, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """JAN01_TAIL_DEDUPE: убрать строки, которые уже есть в хвосте сессии.
+
+        После компакции/перезагрузки истории список сообщений пересобирается
+        (новые dict-объекты, `_db_persisted` снят) — identity-скан не находит
+        префикс, `_scan_start = 0`, и весь хвост уходит в БД заново. Замер
+        01.01: 2 348 554 из 3 231 664 строк — точные дубли (72.5 %).
+
+        Сравниваем по (role, content, tool_calls, tool_call_id) с последними
+        `max(len(messages), 200)` строками сессии. Только `assistant`/`tool`:
+        повтор user-сообщения («делай» дважды) — легитимен и не режется.
+        """
+        if not messages:
+            return messages
+        try:
+            limit = max(len(messages), 200)
+            rows = conn.execute(
+                "SELECT role, content, tool_calls, tool_call_id FROM messages "
+                "WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+        except Exception:
+            return messages
+        seen = {(r[0], r[1], r[2], r[3]) for r in rows}
+        keys = []
+        for msg in messages:
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, str):
+                try:
+                    tool_calls = json.loads(tool_calls)
+                except (json.JSONDecodeError, TypeError):
+                    tool_calls = []
+            keys.append(
+                (
+                    msg.get("role"),
+                    self._encode_content(msg.get("content")),
+                    json.dumps(tool_calls) if tool_calls else None,
+                    msg.get("tool_call_id"),
+                )
+            )
+        # Реплей хвоста: в пачке есть точные копии assistant/tool-строк.
+        # Только тогда режем и user-копии — одиночный повтор «делай» без
+        # реплея остаётся легитимным.
+        replay = any(
+            k in seen
+            for k, msg in zip(keys, messages)
+            if msg.get("role") in ("assistant", "tool")
+        )
+        out: List[Dict[str, Any]] = []
+        for msg, key in zip(messages, keys):
+            role = msg.get("role")
+            if role in ("assistant", "tool"):
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(msg)
+                continue
+            if role == "user" and replay and key in seen:
+                continue
+            out.append(msg)
+        return out
 
     def _insert_message_rows(self, conn, session_id: str, messages: List[Dict[str, Any]]) -> tuple[int, int]:
         """Insert *messages* as fresh active rows for *session_id*.
