@@ -4161,6 +4161,18 @@ def _compress_context_via_codex_app_server(
     except Exception:
         pass
 
+    # jan01: JAN01_CODEX_SKILL_VIEW_DEDUP — same as the normal compression branch (reset_skill_view_dedup) —
+    # after codex app-server compaction the old skill_view result is gone from
+    # context; without this reset the next skill_view returns
+    # {"status":"unchanged","content_returned":false} pointing at a row that
+    # no longer exists (ghost pointer, live case 20261226_093816_7dbde1).
+    try:
+        from tools.skills_tool import reset_skill_view_dedup
+
+        reset_skill_view_dedup(task_id)
+    except Exception:
+        pass
+
     logger.info(
         "codex app-server compaction done: session=%s thread=%s turn=%s",
         getattr(agent, "session_id", None) or "none",

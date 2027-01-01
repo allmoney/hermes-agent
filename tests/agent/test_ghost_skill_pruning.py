@@ -78,7 +78,7 @@ class TestSkillPrunedMarkerEmit:
         )
         assert summary.startswith("[skill_view] name=docker-management (6,000 chars)")
         assert _skill_pruned_marker("docker-management") in summary
-        assert "reload with skill_view(name='docker-management')" in summary
+        assert "call skill_view(name='docker-management') again" in summary
 
     def test_small_skill_view_summary_not_marked(self):
         summary = _summarize_tool_result(

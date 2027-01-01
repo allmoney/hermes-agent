@@ -595,17 +595,20 @@ def _skill_pruned_marker(skill_name: str) -> str:
     ``_reinject_pruned_skill_markers`` — one string, no drift.
     """
     return (
-        f"{SKILL_PRUNED_MARKER_PREFIX} content lost in compression; "
-        f"reload with skill_view(name='{skill_name}')]"
+        f"{SKILL_PRUNED_MARKER_PREFIX} body pruned by compression, the skill is "
+        f"still on disk — call skill_view(name='{skill_name}') again to get it back]"
     )
 
 
 # Matches the canonical marker and captures the skill name. Anchored on the
 # shared prefix constant so a wording change to the marker body updates the
 # emit helper and this extractor together.
+# jan01: JAN01_SKILL_PRUNED_IMPERATIVE — wording is imperative ("call skill_view ... again to get it back") —
+# the old "content lost in compression" read as "it's gone for good" and the
+# model answered "не удалось подгрузить" instead of re-calling skill_view.
 _SKILL_PRUNED_MARKER_RE = re.compile(
     re.escape(SKILL_PRUNED_MARKER_PREFIX)
-    + r"[^\]]*?reload with skill_view\(name='([^']+)'\)"
+    + r"[^\]]*?skill_view\(name='([^']+)'\)"
 )
 
 
@@ -4575,7 +4578,7 @@ the user's correction and record what changed as a result.]
 [Any specific values, error messages, configuration details, or data that would be lost without explicit preservation. NEVER include API keys, tokens, passwords, or credentials — write [REDACTED] instead.]
 
 {_PRUNED_SKILLS_SECTION_HEADING}
-[If any [SKILL_PRUNED: ...reload with skill_view(...)] markers appear in the input,
+[If any [SKILL_PRUNED: ...call skill_view(name='...') again...] markers appear in the input,
 repeat each one verbatim here — copy the exact text, do NOT paraphrase, summarize,
 or describe them. These markers tell the agent which skills must be reloaded before
 use. If none appear, omit this section entirely.]
